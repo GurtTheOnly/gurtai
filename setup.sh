@@ -47,7 +47,7 @@ fi
 # ── Download default model ────────────────────────────────────────────────────
 MODEL_FILE="gurtai.gguf"
 if [ ! -f "$MODEL_FILE" ]; then
-    echo "Downloading default model (Qwen2.5-1.5B Q4_K_M, ~1GB)..."
+    echo "Downloading default model (Qwen2.5-7B Q4_K_M, ~4.5 GB)..."
     ./download-model.sh "$MODEL_FILE"
 else
     echo "Model $MODEL_FILE already present."

@@ -1,321 +1,309 @@
 #!/usr/bin/env python3
-"""
-chat.py — TUI chat interface for GurtAi
-
-Usage:
-    python chat.py                          # connect to localhost:8080
-    python chat.py --server=http://10.0.0.5:8080
-
-Controls:
-    /help          — show commands
-    /confirm       — approve held command
-    /cancel        — reject held command
-    /status        — show budget + server info
-    Ctrl+C / /exit — quit
-"""
 
 from __future__ import annotations
 
-import os
-import sys
-import json
-import readline
-import shutil
-from datetime import datetime
-from pathlib import Path
+import os, sys, shutil, signal, subprocess, re
 from typing import Any
-
 try:
     import requests
 except ImportError:
     print("ERROR: requests not installed. Run: pip install requests")
     sys.exit(1)
 
-HISTFILE = Path.home() / ".gurtai_history"
 SERVER = "http://localhost:8080"
+ANSI_RE = re.compile(r'\033\[[0-9;]*[a-zA-Z]')
+R = "\033[0m"
+B = "\033[1m"
+H = "\033[?25l"
+S = "\033[?25h"
 
-# ── ANSI colors ──────────────────────────────────────────────────────────────
+def fg(h):
+    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    return f"\033[38;2;{r};{g};{b}m"
 
-class C:
-    bold = "\033[1m"
-    dim = "\033[2m"
-    reset = "\033[0m"
-    black = "\033[30m"
-    red = "\033[31m"
-    green = "\033[32m"
-    yellow = "\033[33m"
-    blue = "\033[34m"
-    magenta = "\033[35m"
-    cyan = "\033[36m"
-    white = "\033[37m"
-    bg_black = "\033[40m"
-    bg_red = "\033[41m"
-    bg_green = "\033[42m"
-    bg_yellow = "\033[43m"
-    bg_blue = "\033[44m"
-    bg_magenta = "\033[45m"
-    bg_cyan = "\033[46m"
-    bg_grey = "\033[48;5;236m"
-    grey = "\033[38;5;245m"
-    orange = "\033[38;5;214m"
+def bg(h):
+    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    return f"\033[48;2;{r};{g};{b}m"
 
+PRIMARY = fg("#fab283")
+TEXT = fg("#eeeeee")
+MUTED = fg("#808080")
+BLUE = fg("#5c9cf5")
+GREEN = fg("#7fd88f")
+RED = fg("#e06c75")
+YELLOW = fg("#e5c07b")
+BORDER = fg("#484848")
+ELEMENT_FG = fg("#1e1e1e")
+PANEL_FG = fg("#141414")
 
-LOGO = f"""{C.bg_grey}{C.bold}{C.cyan}╭─{C.reset}{C.bg_grey} {C.bold}{C.magenta}Gurt{C.reset}{C.bg_grey}{C.cyan}Ai{C.reset}{C.bg_grey} {C.cyan}─╮{C.reset}"""
+PANEL_BG = bg("#141414")
+ELEMENT_BG = bg("#1e1e1e")
 
+messages: list[dict] = []
+input_text = ""
+cursor_pos = 0
+pending_sid: str | None = None
+session_id: str | None = None
+status_text = f"{MUTED}idle{R}"
+device_info: dict = {}
 
-def server_url() -> str:
-    for arg in sys.argv:
-        if arg.startswith("--server="):
-            return arg.split("=", 1)[1].rstrip("/")
+def url() -> str:
+    for a in sys.argv:
+        if a.startswith("--server="): return a.split("=",1)[1].rstrip("/")
     return os.environ.get("GURTAI_URL", SERVER)
 
+def rpc(e: str, d: dict = None) -> dict:
+    r = requests.post(f"{url()}{e}", json=d, timeout=120) if d else requests.get(f"{url()}{e}", timeout=10)
+    r.raise_for_status(); return r.json()
 
-def rpc(endpoint: str, data: dict | None = None) -> dict[str, Any]:
-    url = f"{server_url()}{endpoint}"
-    if data:
-        r = requests.post(url, json=data, timeout=60)
-    else:
-        r = requests.get(url, timeout=10)
-    r.raise_for_status()
-    return r.json()
+def ts(): t = shutil.get_terminal_size((80,24)); return t.columns, t.lines
+def vis(s): return len(ANSI_RE.sub("", s))
 
-
-def print_banner():
-    ts = shutil.get_terminal_size((80, 24))
-    width = ts.columns
-
+def get_device() -> dict:
+    info = {}
     try:
-        health = rpc("/health")
-        cfg = rpc("/config")
-        model_status = f"{C.green}✓{C.reset} model loaded" if health.get("model_loaded") else f"{C.yellow}✗{C.reset} safety-only mode"
-        distro = cfg.get("distro", "?")
-        pkg = cfg.get("pkg_manager", "?")
-    except Exception:
-        model_status = f"{C.red}✗{C.reset} server unreachable"
-        distro = "?"
-        pkg = "?"
-
-    print()
-    print(f"{LOGO}")
-    print(f"  {C.grey}Local Linux AI Agent{C.reset}")
-    print(f"  {C.grey}{distro} › {pkg}{C.reset}")
-    print(f"  {model_status}")
-    print(f"  {C.grey}{server_url()}{C.reset}")
-    print()
-
-
-def print_msg(role: str, text: str, color: str, extra: str = ""):
-    label = f"{color}{C.bold}{role}{C.reset}"
-    ts = datetime.now().strftime("%H:%M")
-    lines = text.strip().split("\n")
-    for line in lines:
-        print(f"  {label} {line}")
-    if extra:
-        print(f"  {C.grey}{extra}{C.reset}")
-
-
-def short_feedback(session_id: str, rating: int, correction: str = ""):
-    """Send feedback without prompting."""
+        for l in open("/etc/os-release"):
+            if l.startswith("PRETTY_NAME="): info["os"] = l.split("=",1)[1].strip().strip('"'); break
+    except: info["os"] = "Linux"
+    try: info["kernel"] = subprocess.run(["uname","-r"],capture_output=True,text=True).stdout.strip()
+    except: info["kernel"] = "?"
     try:
-        rpc("/feedback", {"session_id": session_id, "rating": rating, "correction": correction})
-    except Exception:
-        pass
+        for l in open("/proc/cpuinfo"):
+            if l.startswith("model name"): info["cpu"] = " ".join(l.split(":",1)[1].strip().split()[:3]); break
+    except: info["cpu"] = "?"
+    try:
+        with open("/proc/meminfo") as f:
+            for l in f:
+                if l.startswith("MemTotal:"): tk = int(l.split()[1])
+                elif l.startswith("MemAvailable:"): ak = int(l.split()[1])
+        uk = tk - ak; info["ram"] = f"{uk//1024//1024}.{(uk//1024)%1024//100}/{tk//1024//1024}.{(tk//1024)%1024//100}G"
+        info["ram_pct"] = int(uk/tk*100)
+    except: info["ram"] = "?/?G"; info["ram_pct"] = 0
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+        info["uptime"] = f"{int(up//3600)}h {int((up%3600)//60)}m"
+    except: info["uptime"] = "?"
+    try:
+        h = rpc("/health"); info["model"] = "loaded" if h.get("model_loaded") else "no model"
+    except: info["model"] = "offline"
+    return info
 
+def draw():
+    global device_info
+    cols, rows = ts(); device_info = get_device()
+    sw = 30; cw = cols - sw - 1
+    if cw < 44: cw = cols - 2; sw = 0
 
-def handle_response(resp: dict[str, Any]):
-    action = resp.get("action", "chat")
+    out = [H]
+    out.append("\033[2J\033[H")
 
-    if action == "chat":
-        text = resp.get("response", "") or resp.get("explanation", "")
-        print_msg("GurtAi", text, C.cyan)
+    reserve = 5
+    br = rows - reserve
+    visible = messages[-br:] if len(messages) > br else messages
 
-    elif action == "refuse":
-        print_msg("GurtAi", resp.get("response", "Request refused."), C.red)
+    left = []
+    for msg in visible:
+        role = msg.get("role","")
+        text = msg.get("text","")
+        extra = msg.get("extra","")
+        rail = PRIMARY if role == "user" else (BLUE if role == "assistant" else MUTED)
+        for w in _wrap(text, cw-6):
+            left.append(f"  {rail}\u2503{R} {B}{w}{R}")
+        if extra:
+            for w in _wrap(extra, cw-6):
+                left.append(f"  {MUTED}\u2503{R} {MUTED}{w}{R}")
 
-    elif action == "clarify":
-        print_msg("GurtAi", resp.get("response", "Could you clarify?"), C.yellow)
+    while len(left) < br:
+        left.append("")
 
-    elif action == "command":
-        cmd = resp.get("command", "")
-        expl = resp.get("explanation", "")
-        exec_result = resp.get("executed")
-        requires_conf = resp.get("requires_confirmation", False)
-        sid = resp.get("session_id", "")
+    right = []
+    if sw > 0:
+        rp = device_info.get("ram_pct",0)
+        rc = GREEN if rp < 65 else (YELLOW if rp < 85 else RED)
+        right.append(f"{BORDER}\u2502{R}  {B}Details{R}")
+        right.append(f"{BORDER}\u2502{R}")
+        right.append(f"{BORDER}\u2502{R}  session")
+        right.append(f"{BORDER}\u2502{R}  {(session_id or '\u2014')[:18]}")
+        right.append(f"{BORDER}\u2502{R}")
+        right.append(f"{BORDER}\u2502{R}  model")
+        right.append(f"{BORDER}\u2502{R}  {device_info.get('model','?')}")
+        right.append(f"{BORDER}\u2502{R}")
+        right.append(f"{BORDER}\u2502{R}  memory")
+        right.append(f"{BORDER}\u2502{R}  {rc}{device_info.get('ram','?')}{R}")
+        right.append(f"{BORDER}\u2502{R}")
+        right.append(f"{BORDER}\u2502{R}  status")
+        right.append(f"{BORDER}\u2502{R}  {status_text}")
 
-        if requires_conf:
-            print_msg("GurtAi", f"Command needs confirmation:", C.yellow)
-            print(f"    {C.bold}{cmd}{C.reset}")
-            print(f"    {C.grey}Use /confirm to approve or /cancel to reject{C.reset}")
-            if sid:
-                print(f"    {C.grey}session: {sid}{C.reset}")
-        elif exec_result:
-            rc = exec_result.get("returncode", -1)
-            out = exec_result.get("stdout", "")
-            err = exec_result.get("stderr", "")
-            ok = rc == 0
-            print_msg("GurtAi", f"`{cmd}` → exit {rc}", C.green if ok else C.red)
-            if out:
-                for line in out.split("\n"):
-                    print(f"    {C.grey}{line}{C.reset}")
-            if err:
-                for line in err.split("\n"):
-                    print(f"    {C.red}{line}{C.reset}")
+    while len(right) < br:
+        right.append(f"{BORDER}\u2502{R}")
+
+    for i in range(br):
+        l = left[i] if i < len(left) else ""
+        r = right[i] if i < len(right) else ""
+        if sw > 0:
+            l_pad = cw - vis(l) + 2
+            if l_pad < 0: l_pad = 0
+            out.append(f"{l}{' ' * l_pad}{r}")
         else:
-            print_msg("GurtAi", f"{expl}", C.green)
-            print(f"    {C.bold}{cmd}{C.reset}")
+            out.append(l)
 
+    mi = cw - 8
+    d = input_text[-mi:] if len(input_text) > mi else input_text
+    inp_text = f"  {BORDER}\u2503{R} {ELEMENT_BG}{d}{R}"
+    inp_vis = vis(inp_text)
+    inp_fill = cw - inp_vis
+    if inp_fill > 0:
+        inp_text += f"{ELEMENT_BG}{' ' * inp_fill}{R}"
+    else:
+        inp_text = inp_text[:cw]
 
-def handle_confirm():
+    corner = f"  {BORDER}\u2579{R}"
+    sep = f"{PANEL_BG}{ELEMENT_FG}{'\u2580' * cw}{R}"
+
+    status_clean = ANSI_RE.sub("", status_text)
+    hints_left = f"  {MUTED}{status_clean}{R}"
+    hints_right = f"{MUTED}\u2318C quit{R}"
+    h_left_vis = vis(hints_left)
+    h_right_vis = vis(hints_right)
+    hints_fill = cw - h_left_vis - h_right_vis - 4
+    if hints_fill < 0: hints_fill = 0
+    hints = f"{hints_left}{' ' * hints_fill}  {hints_right}"
+
+    if sw > 0:
+        sb = f"{BORDER}\u2502{R}"
+        rows_widget = [
+            (inp_text, cw),
+            (corner, vis(corner)),
+            (sep, cw),
+            (hints, cw),
+        ]
+        for txt, w in rows_widget:
+            pad_w = cw - w + 2
+            if pad_w < 0: pad_w = 0
+            out.append(f"{txt}{' ' * pad_w}{sb}")
+    else:
+        out.append(inp_text)
+        out.append(corner)
+        out.append(sep)
+        out.append(hints)
+
+    sys.stdout.write("\n".join(out)); sys.stdout.flush()
+
+def _wrap(text, width):
+    if not text: return [""]
+    if len(text) <= width: return [text]
+    lines = []
+    while text:
+        if len(text) <= width: lines.append(text); break
+        sp = text.rfind(" ", 0, width+1)
+        if sp == -1: sp = width
+        lines.append(text[:sp]); text = text[sp:].lstrip()
+    return lines
+
+def add_msg(role, text, extra=""):
+    messages.append({"role":role,"text":text,"extra":extra})
+
+def set_status(s):
+    global status_text; status_text = s; draw()
+
+def getch():
+    import termios, tty
+    fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
     try:
-        resp = rpc("/ask", {"query": ""})
-        print_msg("System", "No pending confirmation.", C.grey)
-    except Exception:
-        pass
-
+        tty.setraw(fd); ch = sys.stdin.read(1)
+        if ch == "\x1b": ch += sys.stdin.read(2)
+        return ch
+    finally: termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 def main():
-    global SERVER
-    SERVER = server_url()
+    global input_text, cursor_pos, pending_sid, session_id
 
-    # Try loading model
-    if HISTFILE.exists():
-        readline.read_history_file(str(HISTFILE))
-    readline.set_history_length(500)
+    signal.signal(signal.SIGWINCH, lambda *_: None)
 
-    print_banner()
-    print(f"  {C.grey}Type /help for commands · Ctrl+C to quit{C.reset}\n")
-
-    pending_sid: str | None = None
+    add_msg("assistant", "Hey cutie, we got some work to do here \u2014 what you wanna start with?")
+    draw()
 
     while True:
-        try:
-            line = input(f"  {C.magenta}❯{C.reset} ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+        ch = getch()
+        if ch in ("\x03", "\x04"): break
 
-        if not line:
-            continue
-
-        readline.add_history(line)
-
-        if line == "/exit" or line == "/quit":
-            break
-
-        if line == "/help":
-            print(f"  {C.grey}/teach <k> <v> — teach GurtAi a fact (e.g. /teach user_name Gurt){C.reset}")
-            print(f"  {C.grey}/knowledge     — see what GurtAi has learned{C.reset}")
-            print(f"  {C.grey}/confirm       — approve held command{C.reset}")
-            print(f"  {C.grey}/cancel        — reject held command{C.reset}")
-            print(f"  {C.grey}/status        — server health + budget{C.reset}")
-            print(f"  {C.grey}/exit          — quit{C.reset}")
-            continue
-
-        if line.startswith("/teach "):
-            parts = line[len("/teach "):].split(" ", 1)
-            if len(parts) == 2:
+        if ch in ("\r", "\n"):
+            line = input_text.strip(); input_text = ""; cursor_pos = 0; draw()
+            if not line: continue
+            if line in ("/exit","/quit"): break
+            if line == "/help":
+                add_msg("system", "/teach <k> <v>\n/knowledge\n/confirm\n/cancel\n/status\n/exit"); draw(); continue
+            if line.startswith("/teach "):
+                p = line[7:].split(" ",1)
+                if len(p)==2:
+                    try: rpc("/teach",{"key":p[0],"value":p[1]}); add_msg("assistant",f"Got it! Remembering: {p[0]} = {p[1]}")
+                    except Exception as e: add_msg("assistant",f"Oops: {e}")
+                else: add_msg("assistant","Usage: /teach <key> <value>")
+                draw(); continue
+            if line == "/knowledge":
                 try:
-                    r = rpc("/teach", {"key": parts[0], "value": parts[1]})
-                    print(f"  {C.green}Learned: {parts[0]} = {parts[1]}{C.reset}")
-                except Exception as e:
-                    print(f"  {C.red}{e}{C.reset}")
-            else:
-                print(f"  {C.yellow}Usage: /teach <key> <value>{C.reset}")
-            continue
+                    r = rpc("/knowledge"); f = r.get("facts",{})
+                    if f: add_msg("assistant","\n".join(f"  {k}: {v}" for k,v in f.items()))
+                    else: add_msg("assistant","Nothing learned yet. Try /teach!")
+                except Exception as e: add_msg("assistant",f"Oops: {e}")
+                draw(); continue
+            if line == "/status":
+                try:
+                    h = rpc("/health"); c = rpc("/config"); m = "loaded" if h.get("model_loaded") else "not loaded"
+                    add_msg("system",f"Model: {m}\nDistro: {c.get('distro','?')}\nPkg: {c.get('pkg_manager','?')}")
+                except: add_msg("assistant","Can't reach server.")
+                draw(); continue
+            if line == "/confirm":
+                if pending_sid:
+                    try:
+                        rp = rpc("/confirm",{"session_id":pending_sid,"confirm":True}); ex = rp.get("executed")
+                        if ex: add_msg("assistant",f"Confirmed \u2192 exit {ex.get('returncode',-1)}",ex.get("stdout",""))
+                        pending_sid = None
+                    except Exception as e: add_msg("assistant",f"Error: {e}")
+                else: add_msg("assistant","Nothing to confirm.")
+                draw(); continue
+            if line == "/cancel":
+                if pending_sid:
+                    try: rpc("/confirm",{"session_id":pending_sid,"confirm":False}); add_msg("assistant","Cancelled."); pending_sid = None
+                    except Exception as e: add_msg("assistant",f"Error: {e}")
+                else: add_msg("assistant","Nothing to cancel.")
+                draw(); continue
 
-        if line == "/knowledge":
+            add_msg("user", line)
+            set_status(f"{YELLOW}generating{R}")
             try:
-                r = rpc("/knowledge")
-                facts = r.get("facts", {})
-                recipes = r.get("recipes", [])
-                stats = r.get("feedback", {})
-                if facts:
-                    print(f"  {C.cyan}Things I know:{C.reset}")
-                    for k, v in facts.items():
-                        print(f"    {C.grey}{k}:{C.reset} {v}")
-                if recipes:
-                    print(f"  {C.cyan}Recipes learned:{C.reset}")
-                    for rec in recipes[-5:]:
-                        print(f"    {C.grey}\"{rec['query']}\" →{C.reset} {rec['command']}")
-                print(f"  {C.grey}Feedback: {stats.get('total', 0)} total, {stats.get('positive', 0)} positive{C.reset}")
-            except Exception as e:
-                print(f"  {C.red}{e}{C.reset}")
-            continue
+                d = {"query":line}
+                if session_id: d["session_id"] = session_id
+                if pending_sid: d["session_id"] = pending_sid
+                rp = rpc("/ask", d); session_id = rp.get("session_id", session_id)
+                if rp.get("requires_confirmation"): pending_sid = rp.get("session_id", pending_sid)
+                a = rp.get("action","chat"); t = rp.get("response","") or rp.get("explanation","")
+                if a == "command":
+                    cmd = rp.get("command",""); ex = rp.get("executed")
+                    if rp.get("requires_confirmation"): add_msg("assistant",f"Needs OK:\n  {cmd}","Type /confirm or /cancel")
+                    elif ex:
+                        o = ex.get("stdout","")[:500]; e = ex.get("stderr","")[:500]; x = ""
+                        if o: x += f"\n{o}"
+                        if e: x += f"\n{e}"
+                        add_msg("assistant",f"`{cmd}` \u2192 exit {ex.get('returncode',-1)}",x.strip() if x.strip() else "")
+                    else: add_msg("assistant",f"{t}\n  {cmd}")
+                    set_status(f"{GREEN}command{R}")
+                elif a == "refuse": add_msg("assistant",f"{RED}{t}{R}"); set_status(f"{RED}refused{R}")
+                elif a == "clarify": add_msg("assistant",t); set_status(f"{MUTED}idle{R}")
+                else: add_msg("assistant",t); set_status(f"{MUTED}idle{R}")
+            except requests.exceptions.ConnectionError: add_msg("assistant","Can't reach the server."); set_status(f"{RED}offline{R}")
+            except Exception as e: add_msg("assistant",f"Something: {e}"); set_status(f"{RED}error{R}")
 
-        if line == "/status":
-            try:
-                health = rpc("/health")
-                cfg = rpc("/config")
-                model = f"{C.green}loaded{C.reset}" if health.get("model_loaded") else f"{C.yellow}not loaded{C.reset}"
-                print(f"  {C.grey}server:  {server_url()}{C.reset}")
-                print(f"  {C.grey}model:   {model}{C.reset}")
-                print(f"  {C.grey}distro:  {cfg.get('distro', '?')}{C.reset}")
-                print(f"  {C.grey}pkg:     {cfg.get('pkg_manager', '?')}{C.reset}")
-                print(f"  {C.grey}pending: {health.get('pending_confirmations', 0)}{C.reset}")
-            except Exception as e:
-                print(f"  {C.red}error: {e}{C.reset}")
-            continue
+        elif ch == "\x7f":
+            if cursor_pos > 0: input_text = input_text[:cursor_pos-1] + input_text[cursor_pos:]; cursor_pos -= 1; draw()
+        elif ch == "\x1b[D":
+            if cursor_pos > 0: cursor_pos -= 1; draw()
+        elif ch == "\x1b[C":
+            if cursor_pos < len(input_text): cursor_pos += 1; draw()
+        elif ch in ("\x1b[A","\x1b[B"): pass
+        elif len(ch) == 1 and ch.isprintable():
+            input_text = input_text[:cursor_pos] + ch + input_text[cursor_pos:]; cursor_pos += 1; draw()
 
-        if line == "/confirm":
-            if pending_sid:
-                try:
-                    resp = rpc("/confirm", {"session_id": pending_sid, "confirm": True})
-                    exec_result = resp.get("executed")
-                    if exec_result:
-                        rc = exec_result.get("returncode", -1)
-                        ok = rc == 0
-                        print_msg("GurtAi", f"Confirmed → exit {rc}", C.green if ok else C.red)
-                        out = exec_result.get("stdout", "")
-                        err = exec_result.get("stderr", "")
-                        if out:
-                            for l in out.split("\n"):
-                                print(f"    {C.grey}{l}{C.reset}")
-                        if err:
-                            for l in err.split("\n"):
-                                print(f"    {C.red}{l}{C.reset}")
-                    pending_sid = None
-                except Exception as e:
-                    print(f"  {C.red}error: {e}{C.reset}")
-            else:
-                print(f"  {C.grey}No pending command.{C.reset}")
-            continue
+    sys.stdout.write(f"{S}\n"); sys.stdout.flush()
 
-        if line == "/cancel":
-            if pending_sid:
-                try:
-                    rpc("/confirm", {"session_id": pending_sid, "confirm": False})
-                    print(f"  {C.yellow}Cancelled.{C.reset}")
-                    pending_sid = None
-                except Exception as e:
-                    print(f"  {C.red}error: {e}{C.reset}")
-            else:
-                print(f"  {C.grey}No pending command.{C.reset}")
-            continue
-
-        # ── Send query ────────────────────────────────────────────────
-        try:
-            data = {"query": line}
-            if pending_sid:
-                data["session_id"] = pending_sid
-            resp = rpc("/ask", data)
-
-            # Track pending session
-            if resp.get("requires_confirmation"):
-                pending_sid = resp.get("session_id", pending_sid)
-
-            handle_response(resp)
-
-        except requests.exceptions.ConnectionError:
-            print(f"  {C.red}Cannot connect to {server_url()}{C.reset}")
-            print(f"  {C.grey}Is the server running?{C.reset}")
-        except Exception as e:
-            print(f"  {C.red}error: {e}{C.reset}")
-
-    # Save history
-    HISTFILE.parent.mkdir(parents=True, exist_ok=True)
-    readline.write_history_file(str(HISTFILE))
-    print(f"  {C.grey}bye{C.reset}")
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()

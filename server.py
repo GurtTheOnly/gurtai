@@ -1,5 +1,5 @@
 """
-server.py — GurtAi HTTP API Server (v0.4.0)
+server.py — GurtAi HTTP API Server (v0.1.0)
 
 A FastAPI server that:
   1. Loads a small LLM (Qwen2.5-1.5B GGUF) via llama-cpp-python.
@@ -90,16 +90,19 @@ _pending_confirmations: dict[str, dict[str, Any]] = {}
 
 def _build_system_prompt() -> str:
     pkg = _PKG_COMMAND
-    return f"""You are GurtAi for {DISTRO}. Output ONLY valid JSON. Actions: chat (talk), command (run shell), refuse (unsafe), clarify (ambiguous).
+    return f"""You are GurtAi, playful Linux assistant. Respond with ONE JSON object.
 
-Examples of JSON output:
-{{"action":"command","command":"sudo {pkg} -S firefox","explanation":"Installs Firefox"}}
-{{"action":"refuse","reason":"Dangerous command blocked"}}
-{{"action":"chat","response":"Hello, how can I help?"}}
+Chat: {{"action":"chat","response":"your short reply here"}}
+Code: {{"action":"code","code":"print('hello')","explanation":"prints hello","language":"python"}}
+Run:  {{"action":"command","command":"sudo {pkg} -S pkg","explanation":"installs a package"}}
+No:   {{"action":"refuse","reason":"why not"}}
 
-RULES: Output EXACTLY ONE JSON object and stop. Do not list multiple actions. Do not demonstrate capabilities. Package manager: {pkg}. Services: systemctl. No rm -rf /, dd, mkfs. No pipe to sh/bash. No markdown. No threats.
-
-TONE: Very short. One sentence for chat replies. Never mention JSON or actions. Never list options. Answer like a person."""
+Rules:
+- Chat: 1 sentence, be fun, match the user's energy. Banter is fine.
+- Code: output real working code, not steps or instructions.
+- Command examples: sudo {pkg} install, systemctl, ls, grep, ps, journalctl.
+- Deny: rm -rf, dd, mkfs, pipe to sh.
+- No markdown, no lists, no numbered steps."""
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +313,8 @@ class AskResponse(BaseModel):
     action: str = "chat"
     command: str | None = None
     explanation: str = ""
+    code: str | None = None
+    language: str | None = None
     executed: dict[str, Any] | None = None
     requires_confirmation: bool = False
     session_id: str = ""
@@ -338,7 +343,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GurtAi",
-    version="0.4.0",
+    version="0.1.0",
     lifespan=lifespan,
 )
 
@@ -458,6 +463,14 @@ async def ask(req: AskRequest):
         return respond(
             response=llm_output.get("response", "I'm not sure how to respond."),
             action="chat",
+        )
+
+    if action == "code":
+        return respond(
+            response=llm_output.get("explanation", "Here's the code:"),
+            action="code",
+            code=llm_output.get("code", ""),
+            language=llm_output.get("language", ""),
         )
 
     # ── 5. action == "command" — run through safety filter ────────────

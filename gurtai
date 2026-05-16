@@ -15,7 +15,7 @@ source "$DIR/venv/bin/activate"
 # Start server if not already running
 if ! curl -sf "$URL/health" > /dev/null 2>&1; then
     echo "Starting GurtAi server..."
-    uvicorn server:app --host "$HOST" --port "$PORT" &
+    uvicorn server:app --host "$HOST" --port "$PORT" --log-level warning > /dev/null 2>&1 &
     SERVER_PID=$!
     # Wait for server
     for i in $(seq 1 15); do
