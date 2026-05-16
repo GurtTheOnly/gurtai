@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from safety import SafetyFilter, SafetyResult
 from store import SessionStore, get_store
 from learn import get_knowledge, get_recipes, get_feedback
+from vault import search as search_vault
 
 # ---------------------------------------------------------------------------
 # Configuration (environment variables)
@@ -143,7 +144,8 @@ def _load_llm():
 
 
 def _query_llm(user_query: str, *, history: str = "",
-               knowledge_context: str = "", recipe_context: str = "") -> dict[str, Any]:
+               knowledge_context: str = "", recipe_context: str = "",
+               vault_context: str = "") -> dict[str, Any]:
     """Send a prompt to the LLM and parse the JSON response.
 
     Returns a dict with at minimum {"action": ...}.  On failure returns
@@ -164,6 +166,8 @@ def _query_llm(user_query: str, *, history: str = "",
         prompt += f"\n\nContext:\n{knowledge_context}"
     if recipe_context:
         prompt += f"\n\nContext:\n{recipe_context}"
+    if vault_context:
+        prompt += f"\n\nVault Notes:\n{vault_context}"
     if history:
         prompt += f"\n\nHistory:\n{history}"
     prompt += f"\n\nUser: {user_query}\n\nAssistant: "
@@ -423,11 +427,12 @@ async def ask(req: AskRequest):
     # Store user turn
     _store.append(session_id, "user", query)
 
-    # ── 1. Build context from history + knowledge ──────────────────────
+    # ── 1. Build context from history + knowledge + vault ──────────────
     recent = _store.recent(session_id, n=6)
     history = _store.format_history(recent[:-1]) if len(recent) > 1 else ""
     knowledge_context = _knowledge.as_context()
     recipe_context = _recipes.as_context()
+    vault_context = search_vault(query)
 
     # Try to find a matching recipe first
     if not history:  # only on fresh turns
@@ -438,7 +443,8 @@ async def ask(req: AskRequest):
     # ── 3. Get LLM response ───────────────────────────────────────────
     llm_output = _query_llm(query, history=history,
                             knowledge_context=knowledge_context,
-                            recipe_context=recipe_context)
+                            recipe_context=recipe_context,
+                            vault_context=vault_context)
     action = llm_output.get("action", "chat")
 
     def respond(**kwargs) -> AskResponse:
