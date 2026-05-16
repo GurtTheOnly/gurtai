@@ -20,6 +20,7 @@ B = "\033[1m"
 H = "\033[?25l"
 S = "\033[?25h"
 TITLE = "\033]0;GurtAi\007"
+CLEAR = "\033[2J\033[H"
 
 def fg(h):
     r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
@@ -115,8 +116,6 @@ def _wrap(text: str, width: int) -> list[str]:
             lines.append(text)
             break
         sp = text.rfind(" ", 0, width + 1)
-        if sp == -1:
-            sp = width
         if sp <= 0:
             lines.append(text)
             break
@@ -132,11 +131,8 @@ def draw():
     budget_state = read_budget()
     cols, rows = ts()
 
-    buf = ["\033[2J\033[H" + H]
-
     logo = f"  {ACCENT}\u256d\u2500{R} {PRIMARY}{B}Gurt{R}{TEXT}{B}Ai{R} {ACCENT}\u2500\u256e{R}"
-    buf.append(logo)
-    buf.append("")
+    gap = ""
 
     msg_slots = rows - 3
     visible = messages[-msg_slots:] if len(messages) > msg_slots else messages
@@ -153,9 +149,9 @@ def draw():
             for w in _wrap(extra, cols - 6):
                 body.append(f"  {MUTED}\u2503{R} {MUTED}{w}{R}")
 
-    buf.extend(body[:msg_slots])
-    while len(buf) < 3 + msg_slots:
-        buf.append("")
+    body = body[:msg_slots]
+    while len(body) < msg_slots:
+        body.append("")
 
     mi = cols - 8
     d = input_text[-mi:] if len(input_text) > mi else input_text
@@ -178,9 +174,9 @@ def draw():
     fill = cols - inp_v - h_left_v - h_right_v - 1
     if fill < 0:
         fill = 0
-    buf.append(f"{inp}{' ' * fill}{h_left}{timer}")
+    footer = f"{inp}{' ' * fill}{h_left}{timer}"
 
-    sys.stdout.write(TITLE + "\n".join(buf))
+    sys.stdout.write(TITLE + CLEAR + H + "\n".join([logo, gap, *body, footer]))
     sys.stdout.flush()
     last_draw = time.time()
 
@@ -238,7 +234,7 @@ def main():
             if line in ("/exit", "/quit"):
                 break
             if line == "/help":
-                add_msg("system", "/teach <k> <v>\n/knowledge\n/confirm\n/cancel\n/status\n/exit")
+                add_msg("system", "/teach <k> <v>\n/knowledge\n/confirm\n/cancel\n/status\n/exit\n/think <q>\n/review")
                 draw()
                 continue
             if line.startswith("/teach "):
@@ -299,6 +295,61 @@ def main():
                         add_msg("assistant", f"Error: {e}")
                 else:
                     add_msg("assistant", "Nothing to cancel.")
+                draw()
+                continue
+
+            if line.startswith("/think "):
+                query = line[7:]
+                add_msg("user", f"think: {query}")
+                set_status(f"{YELLOW}generating{R}")
+                try:
+                    d: dict[str, Any] = {"query": f"Think step by step before answering.\n\n{query}"}
+                    if session_id: d["session_id"] = session_id
+                    if pending_sid: d["session_id"] = pending_sid
+                    rp = rpc("/ask", d)
+                    session_id = rp.get("session_id", session_id)
+                    t = rp.get("response", "") or rp.get("explanation", "")
+                    add_msg("assistant", t)
+                    set_status(f"{MUTED}idle{R}")
+                except requests.exceptions.ConnectionError:
+                    add_msg("assistant", "Can't reach the server.")
+                    set_status(f"{RED}offline{R}")
+                except Exception as e:
+                    add_msg("assistant", f"Something: {e}")
+                    set_status(f"{RED}error{R}")
+                draw()
+                continue
+
+            if line == "/review":
+                if not pending_sid:
+                    add_msg("assistant", "No pending command to review.")
+                    draw()
+                    continue
+                try:
+                    entry = rpc(f"/session/{pending_sid}")
+                    turns = entry.get("turns", [])
+                    last_cmd = ""
+                    for t in reversed(turns):
+                        if isinstance(t.get("content"), dict) and t["content"].get("command"):
+                            last_cmd = t["content"]["command"]
+                            break
+                    if not last_cmd:
+                        add_msg("assistant", "Could not find pending command.")
+                        draw()
+                        continue
+                    add_msg("user", f"review: {last_cmd[:60]}")
+                    set_status(f"{YELLOW}reviewing{R}")
+                    d = {"query": f"Review this command for safety, impact, and potential issues. List risks:\n\n{last_cmd}"}
+                    if session_id: d["session_id"] = session_id
+                    if pending_sid: d["session_id"] = pending_sid
+                    rp = rpc("/ask", d)
+                    session_id = rp.get("session_id", session_id)
+                    t = rp.get("response", "") or rp.get("explanation", "")
+                    add_msg("assistant", t)
+                    set_status(f"{MUTED}idle{R}")
+                except Exception as e:
+                    add_msg("assistant", f"Review error: {e}")
+                    set_status(f"{RED}error{R}")
                 draw()
                 continue
 
