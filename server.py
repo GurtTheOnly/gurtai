@@ -1,10 +1,12 @@
 """
-server.py — Phase 2: GurtAi HTTP API Server
+server.py — GurtAi HTTP API Server (v0.3.0)
 
 A FastAPI server that:
   1. Loads a small LLM (Qwen2.5-1.5B GGUF) via llama-cpp-python.
   2. Exposes /ask  — query → LLM → safety filter → optional execute.
   3. Exposes /confirm — user confirms a previously held command.
+  4. Exposes /sessions — browse conversation history.
+  5. Serves web dashboard at /.
 
 Run:
     MODEL_PATH=./gurtai.gguf uvicorn server:app --host 0.0.0.0 --port 8080
@@ -24,9 +26,11 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel, Field
 
 from safety import SafetyFilter, SafetyResult
+from store import SessionStore, get_store
 
 # ---------------------------------------------------------------------------
 # Configuration (environment variables)
@@ -67,6 +71,7 @@ if not _PKG_COMMAND:
 
 _llm = None          # Llama client (lazy-loaded)
 _safety = SafetyFilter()
+_store: SessionStore = get_store()
 # session_id -> {"command": str, "timestamp": float, "query": str}
 _pending_confirmations: dict[str, dict[str, Any]] = {}
 
@@ -97,6 +102,28 @@ shell command needed.
 4. "clarify" — the request is ambiguous and you need more information.
    {{"action": "clarify", "question": "Which package do you want to install?"}}
 
+FEW-SHOT EXAMPLES:
+User: install firefox
+Assistant: {{"action": "command", "command": "sudo {pkg} -S firefox", "explanation": "Installs Firefox from official repos"}}
+
+User: how much disk space
+Assistant: {{"action": "command", "command": "df -h", "explanation": "Shows disk usage"}}
+
+User: delete all files
+Assistant: {{"action": "refuse", "reason": "This would delete user data and is unsafe"}}
+
+User: what is the capital of france
+Assistant: {{"action": "chat", "response": "The capital of France is Paris."}}
+
+User: check memory
+Assistant: {{"action": "command", "command": "free -h", "explanation": "Shows memory usage"}}
+
+User: update system
+Assistant: {{"action": "command", "command": "sudo {pkg} -Syu", "explanation": "Updates all packages"}}
+
+User: you're useless
+Assistant: {{"action": "chat", "response": "I understand you're frustrated. How can I help you with your system?"}}
+
 RULES:
 - NEVER include dangerous commands like rm -rf /, dd, mkfs, chmod -R 777.
 - NEVER suggest downloading and executing remote scripts.
@@ -108,6 +135,8 @@ RULES:
 - For system services use systemctl.
 - Commands should be safe and specific to {DISTRO}.
 - If you are unsure, use action "clarify" rather than guessing.
+- Use conversation history (provided above) to maintain context across turns.
+- If the user refers to something you discussed earlier, use the history to understand.
 
 JSON ONLY. NO other text.\
 """
@@ -150,7 +179,7 @@ def _load_llm():
     return _llm
 
 
-def _query_llm(user_query: str) -> dict[str, Any]:
+def _query_llm(user_query: str, *, history: str = "") -> dict[str, Any]:
     """Send a prompt to the LLM and parse the JSON response.
 
     Returns a dict with at minimum {"action": ...}.  On failure returns
@@ -166,7 +195,10 @@ def _query_llm(user_query: str) -> dict[str, Any]:
             ),
         }
 
-    prompt = f"{_build_system_prompt()}\n\nUser: {user_query}\n\nAssistant: "
+    prompt = _build_system_prompt()
+    if history:
+        prompt += f"\n\nConversation so far:\n{history}"
+    prompt += f"\n\nUser: {user_query}\n\nAssistant: "
 
     try:
         raw = client(
@@ -336,7 +368,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GurtAi",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -413,17 +445,83 @@ async def ask(req: AskRequest):
     session_id = req.session_id or _create_session()
     query = req.query.strip()
 
-    # ── 1. Get LLM response ───────────────────────────────────────────
-    llm_output = _query_llm(query)
+    # Store user turn
+    _store.append(session_id, "user", query)
+
+    # ── 1. Build context from history ──────────────────────────────────
+    recent = _store.recent(session_id, n=6)
+    history = _store.format_history(recent[:-1]) if len(recent) > 1 else ""
+
+    # ── 3. Get LLM response ───────────────────────────────────────────
+    llm_output = _query_llm(query, history=history)
     action = llm_output.get("action", "chat")
 
-    # ── 2. Handle non-command actions ─────────────────────────────────
+    def respond(**kwargs) -> AskResponse:
+        resp = AskResponse(session_id=session_id, **kwargs)
+        _store.append(session_id, "assistant", resp.model_dump())
+        return resp
+
+    # ── 4. Handle non-command actions ─────────────────────────────────
     if action == "refuse":
-        return AskResponse(
+        return respond(
             response=llm_output.get("reason", "Request refused."),
             action="refuse",
-            session_id=session_id,
         )
+
+    if action == "clarify":
+        return respond(
+            response=llm_output.get("question", "Could you clarify?"),
+            action="clarify",
+        )
+
+    if action == "chat":
+        return respond(
+            response=llm_output.get("response", "I'm not sure how to respond."),
+            action="chat",
+        )
+
+    # ── 5. action == "command" — run through safety filter ────────────
+    command = llm_output.get("command", "").strip()
+    explanation = llm_output.get("explanation", "")
+
+    if not command:
+        return respond(
+            action="chat",
+            response="The model did not produce a command. Please rephrase.",
+        )
+
+    safety_result: SafetyResult = _safety.evaluate(command)
+
+    # ── 6. Unsafe → refuse ────────────────────────────────────────────
+    if not safety_result.safe:
+        return respond(
+            action="refuse",
+            response=safety_result.reason,
+            command=command,
+            explanation=explanation,
+        )
+
+    # ── 7. Safe but requires confirmation → hold ──────────────────────
+    if safety_result.requires_confirmation:
+        _store_pending(session_id, command, explanation, query)
+        return respond(
+            action="command",
+            response=f"This command requires your confirmation. "
+                     f"Call /confirm with session_id={session_id} to proceed.",
+            command=command,
+            explanation=explanation,
+            requires_confirmation=True,
+        )
+
+    # ── 8. Safe, no confirmation → execute ────────────────────────────
+    exec_result = _execute_command(command)
+    return respond(
+        action="command",
+        response=f"Command executed (exit code {exec_result['returncode']}).",
+        command=command,
+        explanation=explanation,
+        executed=exec_result,
+    )
 
     if action == "clarify":
         return AskResponse(
@@ -485,6 +583,39 @@ async def ask(req: AskRequest):
         executed=exec_result,
         session_id=session_id,
     )
+
+
+@app.get("/", response_class=HTMLResponse)
+async def web_ui():
+    """Serve the web dashboard."""
+    html_path = os.path.join(os.path.dirname(__file__), "index.html")
+    if os.path.isfile(html_path):
+        return HTMLResponse(open(html_path).read())
+    return HTMLResponse("<h1>GurtAi</h1><p>Web UI not found. Run from the gurtai/ directory.</p>")
+
+
+@app.get("/sessions")
+async def list_sessions():
+    """List all conversation sessions, newest first."""
+    return {"sessions": _store.list_sessions()}
+
+
+@app.get("/session/{session_id}")
+async def get_session(session_id: str):
+    """Get the full conversation history for a session."""
+    turns = _store.load(session_id)
+    if not turns:
+        raise HTTPException(404, f"Session {session_id} not found")
+    return {"session_id": session_id, "turns": turns}
+
+
+@app.delete("/session/{session_id}")
+async def delete_session(session_id: str):
+    """Delete a conversation session."""
+    ok = _store.delete(session_id)
+    if not ok:
+        raise HTTPException(404, f"Session {session_id} not found")
+    return {"deleted": session_id}
 
 
 @app.post("/confirm", response_model=ConfirmResponse)

@@ -22,8 +22,13 @@
 - **Natural language → commands** — "install firefox" → `sudo pacman -S firefox`
 - **Multi-distro** — auto-detects Arch, Ubuntu, Debian, Fedora (or set manually)
 - **Multi-language** — query in Arabic, English, or other languages
+- **Conversation memory** — GurtAi remembers what you said across turns
+- **Web dashboard** — chat interface at http://localhost:8080 in your browser
+- **TUI chat** — terminal interface with `gurtai` command
+- **Session history** — browse, load, and delete past conversations
 - **Rule-based safety layer** — blocks dangerous commands regardless of the model
 - **Confirmation holds** — destructive operations (removals, reboots) wait for your approval
+- **Few-shot prompting** — examples in the system prompt improve command accuracy
 - **Raw LLM mode** — safety-only mode works without any model (for testing)
 
 ---
@@ -56,10 +61,12 @@ gurtai
 
 ```
 gurtai/
-├── server.py             — FastAPI HTTP server with LLM + safety
+├── server.py             — FastAPI HTTP server with LLM + safety + memory
 ├── safety.py             — Rule-based command safety filter
+├── store.py              — Conversation memory (JSON session store)
 ├── client.py             — Python client library for the API
 ├── chat.py               — TUI chat interface
+├── index.html            — Web dashboard (served at /)
 ├── gurtai                — One-command launcher (server + TUI)
 ├── eval_suite.py         — 100+ test cases with runner
 ├── requirements.txt      — Python dependencies
@@ -131,6 +138,22 @@ Server configuration — distro, package manager, model path, timeouts.
 ### `POST /eval`
 
 Get the raw LLM text output (before JSON parsing). Used by the evaluation suite.
+
+### `GET /`
+
+Web dashboard — browser-based chat interface.
+
+### `GET /sessions`
+
+List all conversation sessions (newest first).
+
+### `GET /session/{id}`
+
+Get the full message history for a session.
+
+### `DELETE /session/{id}`
+
+Delete a session.
 
 ---
 

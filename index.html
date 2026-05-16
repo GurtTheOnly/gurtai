@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GurtAi</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0d1117; color: #c9d1d9; height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    padding: 16px 24px; border-bottom: 1px solid #21262d; display: flex;
+    align-items: center; gap: 12px; flex-shrink: 0;
+  }
+  header h1 { font-size: 20px; color: #58a6ff; }
+  header h1 span { color: #bc8cff; }
+  header .status { font-size: 12px; color: #8b949e; margin-left: auto; }
+  header .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+  header .status .dot.online { background: #3fb950; }
+  header .status .dot.offline { background: #f85149; }
+  #chat { flex: 1; overflow-y: auto; padding: 16px 24px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 80%; padding: 10px 14px; border-radius: 8px; line-height: 1.5; font-size: 14px; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: #1f6feb; color: #fff; }
+  .msg.assistant { align-self: flex-start; background: #161b22; border: 1px solid #30363d; }
+  .msg.assistant .label { font-size: 11px; color: #58a6ff; margin-bottom: 4px; font-weight: 600; }
+  .msg.assistant .action { font-size: 11px; color: #8b949e; margin-top: 4px; }
+  .msg.assistant .cmd { background: #0d1117; padding: 6px 10px; border-radius: 4px; font-family: monospace; font-size: 13px; margin-top: 4px; color: #7ee787; }
+  .msg.assistant .output { background: #0d1117; padding: 6px 10px; border-radius: 4px; font-family: monospace; font-size: 12px; margin-top: 4px; color: #8b949e; max-height: 200px; overflow-y: auto; }
+  .msg.assistant .refuse { color: #f85149; }
+  .msg.assistant .confirm { color: #d29922; }
+  #input-area { padding: 12px 24px; border-top: 1px solid #21262d; display: flex; gap: 8px; flex-shrink: 0; }
+  #input { flex: 1; padding: 10px 14px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #c9d1d9; font-size: 14px; outline: none; }
+  #input:focus { border-color: #58a6ff; }
+  #send { padding: 10px 20px; border: none; border-radius: 6px; background: #1f6feb; color: #fff; font-size: 14px; cursor: pointer; font-weight: 600; }
+  #send:hover { background: #388bfd; }
+  #send:disabled { opacity: 0.5; cursor: not-allowed; }
+  #sidebar { display: none; position: fixed; right: 0; top: 0; width: 300px; height: 100%; background: #161b22; border-left: 1px solid #30363d; padding: 16px; overflow-y: auto; }
+  #sidebar.open { display: block; }
+  #sidebar h2 { font-size: 14px; margin-bottom: 12px; color: #8b949e; text-transform: uppercase; letter-spacing: 1px; }
+  #sidebar .session { padding: 8px; border-radius: 4px; cursor: pointer; margin-bottom: 4px; font-size: 13px; color: #c9d1d9; }
+  #sidebar .session:hover { background: #21262d; }
+  #sidebar .session .preview { color: #8b949e; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #sidebar-toggle { background: none; border: none; color: #8b949e; cursor: pointer; font-size: 16px; padding: 4px 8px; }
+  #sidebar-toggle:hover { color: #c9d1d9; }
+  .loading { display: inline-block; width: 12px; height: 12px; border: 2px solid #8b949e; border-top-color: #58a6ff; border-radius: 50%; animation: spin 0.6s linear infinite; margin-left: 8px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .welcome { text-align: center; color: #8b949e; margin-top: 40px; }
+  .welcome h2 { font-size: 24px; color: #58a6ff; margin-bottom: 8px; }
+  .welcome h2 span { color: #bc8cff; }
+  .welcome p { font-size: 14px; }
+  .clear-btn { background: none; border: 1px solid #30363d; color: #8b949e; padding: 4px 12px; border-radius: 4px; cursor: pointer; font-size: 12px; margin-left: auto; }
+  .clear-btn:hover { border-color: #f85149; color: #f85149; }
+</style>
+</head>
+<body>
+<header>
+  <button id="sidebar-toggle" title="Session history">☰</button>
+  <h1><span>Gurt</span>Ai</h1>
+  <button class="clear-btn" id="clear-btn">New chat</button>
+  <div class="status"><span class="dot offline" id="status-dot"></span><span id="status-text">Connecting...</span></div>
+</header>
+
+<div id="chat">
+  <div class="welcome" id="welcome">
+    <h2><span>Gurt</span>Ai</h2>
+    <p>Ask me anything about your system.<br>Type a command in natural language.</p>
+  </div>
+</div>
+
+<div id="input-area">
+  <input id="input" type="text" placeholder="Ask me anything..." autofocus>
+  <button id="send">Send</button>
+</div>
+
+<div id="sidebar">
+  <h2>Sessions</h2>
+  <div id="session-list"></div>
+</div>
+
+<script>
+const BASE = '';
+let sessionId = null;
+let loading = false;
+
+const chat = document.getElementById('chat');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const statusDot = document.getElementById('status-dot');
+const statusText = document.getElementById('status-text');
+const sidebar = document.getElementById('sidebar');
+const sessionList = document.getElementById('session-list');
+
+function addMsg(role, content, extra = '') {
+  const el = document.getElementById('welcome');
+  if (el) el.remove();
+  const div = document.createElement('div');
+  div.className = `msg ${role}`;
+  if (role === 'assistant') {
+    let html = `<div class="label">GurtAi</div>`;
+    if (extra.action) html += `<div class="action">${extra.action}</div>`;
+    if (content) html += `<div>${escapeHtml(content)}</div>`;
+    if (extra.command) html += `<div class="cmd">$ ${escapeHtml(extra.command)}</div>`;
+    if (extra.reason) html += `<div class="refuse">${escapeHtml(extra.reason)}</div>`;
+    if (extra.confirm) html += `<div class="confirm">${escapeHtml(extra.confirm)}</div>`;
+    if (extra.stdout) html += `<div class="output">${escapeHtml(extra.stdout)}</div>`;
+    if (extra.stderr) html += `<div class="output" style="color:#f85149">${escapeHtml(extra.stderr)}</div>`;
+    div.innerHTML = html;
+  } else {
+    div.textContent = content;
+  }
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function escapeHtml(s) {
+  if (!s) return '';
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function setLoading(v) {
+  loading = v;
+  sendBtn.disabled = v;
+  sendBtn.textContent = v ? '...' : 'Send';
+}
+
+async function sendQuery() {
+  const q = input.value.trim();
+  if (!q || loading) return;
+  input.value = '';
+  addMsg('user', q);
+  setLoading(true);
+
+  try {
+    const body = { query: q };
+    if (sessionId) body.session_id = sessionId;
+    const r = await fetch(`${BASE}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    sessionId = data.session_id;
+
+    const extra = {};
+    if (data.action) extra.action = data.action;
+    if (data.command) extra.command = data.command;
+    if (data.explanation) extra.reason = data.explanation;
+    if (data.requires_confirmation) extra.confirm = 'Requires confirmation — use /confirm';
+    if (data.executed) {
+      if (data.executed.stdout) extra.stdout = data.executed.stdout;
+      if (data.executed.stderr) extra.stderr = data.executed.stderr;
+    }
+
+    let text = data.response || '';
+    addMsg('assistant', text, extra);
+  } catch (e) {
+    addMsg('assistant', `Error: ${e.message}`);
+  }
+  setLoading(false);
+}
+
+async function checkHealth() {
+  try {
+    const r = await fetch(`${BASE}/health`);
+    const data = await r.json();
+    statusDot.className = 'dot online';
+    statusText.textContent = data.model_loaded ? 'Online · Model loaded' : 'Online · Safety only';
+  } catch {
+    statusDot.className = 'dot offline';
+    statusText.textContent = 'Offline';
+  }
+}
+
+async function loadSessions() {
+  try {
+    const r = await fetch(`${BASE}/sessions`);
+    const data = await r.json();
+    sessionList.innerHTML = '';
+    for (const s of data.sessions) {
+      const div = document.createElement('div');
+      div.className = 'session';
+      div.innerHTML = `<div>${escapeHtml(s.preview || '(empty)')}</div><div class="preview">${s.turns} turns</div>`;
+      div.onclick = () => loadSession(s.session_id);
+      sessionList.appendChild(div);
+    }
+  } catch {}
+}
+
+async function loadSession(id) {
+  try {
+    const r = await fetch(`${BASE}/session/${id}`);
+    const data = await r.json();
+    sessionId = id;
+    chat.querySelectorAll('.msg').forEach(el => el.remove());
+    for (const turn of data.turns) {
+      if (turn.role === 'user') addMsg('user', typeof turn.content === 'string' ? turn.content : turn.content.query);
+      else {
+        const c = turn.content;
+        if (c && c.action) {
+          const extra = {};
+          if (c.command) extra.command = c.command;
+          if (c.explanation) extra.reason = c.explanation;
+          if (c.executed) {
+            if (c.executed.stdout) extra.stdout = c.executed.stdout;
+            if (c.executed.stderr) extra.stderr = c.executed.stderr;
+          }
+          addMsg('assistant', c.response || '', extra);
+        }
+      }
+    }
+    sidebar.classList.remove('open');
+  } catch {}
+}
+
+document.getElementById('clear-btn').onclick = () => {
+  sessionId = null;
+  chat.querySelectorAll('.msg').forEach(el => el.remove());
+  const w = document.createElement('div');
+  w.className = 'welcome';
+  w.id = 'welcome';
+  w.innerHTML = '<h2><span>Gurt</span>Ai</h2><p>Ask me anything about your system.</p>';
+  chat.appendChild(w);
+};
+
+document.getElementById('sidebar-toggle').onclick = () => {
+  sidebar.classList.toggle('open');
+  if (sidebar.classList.contains('open')) loadSessions();
+};
+
+sendBtn.onclick = sendQuery;
+input.onkeydown = (e) => { if (e.key === 'Enter') sendQuery(); };
+
+checkHealth();
+setInterval(checkHealth, 10000);
+</script>
+</body>
+</html>
