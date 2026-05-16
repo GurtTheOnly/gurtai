@@ -6,6 +6,9 @@ HOST="0.0.0.0"
 PORT="${GURTAI_PORT:-8080}"
 URL="http://${HOST}:${PORT}"
 
+# Move to the project directory
+cd "$DIR"
+
 # Activate venv
 source "$DIR/venv/bin/activate"
 
