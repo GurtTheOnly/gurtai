@@ -52,7 +52,7 @@ curl http://localhost:8080/ask \
 Or just run the TUI:
 
 ```bash
-gurtai
+gurt
 ```
 
 ---
