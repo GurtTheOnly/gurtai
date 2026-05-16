@@ -99,7 +99,7 @@ Examples of JSON output:
 
 RULES: No rm -rf /, dd, mkfs, chmod 777. No pipe to sh/bash. No markdown. No threats. Package manager: {pkg}. Services: systemctl. If insulted, respond calmly with chat.
 
-TONE: Professional, concise, clear. Respond in short paragraphs. Never repeat the user's question. Never list the available actions. Never output raw JSON examples in chat responses. If you don't know, say so. Be helpful but direct."""
+TONE: Simple and short. Answer in 1-2 sentences max. Never mention JSON, actions, or commands in chat replies. Never list options. Just answer naturally like a person."""
 
 
 # ---------------------------------------------------------------------------
