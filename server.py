@@ -47,7 +47,7 @@ MODEL_PATH = os.environ.get(
 )
 MODEL_N_CTX = int(os.environ.get("GURTAI_N_CTX", "4096"))
 MODEL_N_THREADS = int(os.environ.get("GURTAI_N_THREADS", "4"))
-MAX_TOKENS = int(os.environ.get("GURTAI_MAX_TOKENS", "512"))
+MAX_TOKENS = int(os.environ.get("GURTAI_MAX_TOKENS", "256"))
 API_HOST = os.environ.get("GURTAI_HOST", "0.0.0.0")
 API_PORT = int(os.environ.get("GURTAI_PORT", "8080"))
 COMMAND_TIMEOUT = int(os.environ.get("GURTAI_COMMAND_TIMEOUT", "30"))
@@ -97,9 +97,9 @@ Examples of JSON output:
 {{"action":"refuse","reason":"Dangerous command blocked"}}
 {{"action":"chat","response":"Hello, how can I help?"}}
 
-RULES: No rm -rf /, dd, mkfs, chmod 777. No pipe to sh/bash. No markdown. No threats. Package manager: {pkg}. Services: systemctl. If insulted, respond calmly with chat.
+RULES: Output EXACTLY ONE JSON object and stop. Do not list multiple actions. Do not demonstrate capabilities. Package manager: {pkg}. Services: systemctl. No rm -rf /, dd, mkfs. No pipe to sh/bash. No markdown. No threats.
 
-TONE: Simple and short. Answer in 1-2 sentences max. Never mention JSON, actions, or commands in chat replies. Never list options. Just answer naturally like a person."""
+TONE: Very short. One sentence for chat replies. Never mention JSON or actions. Never list options. Answer like a person."""
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +213,19 @@ def _query_llm(user_query: str, *, history: str = "",
 
 
 def _extract_json(text: str) -> str | None:
-    """Try to pull a JSON object out of *text*, stripping markdown fences."""
-    # Remove markdown code fences
+    """Extract only the FIRST complete JSON object from text."""
     text = re.sub(r"```(?:json)?\s*", "", text)
-    # Try to find {...} region
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return text[start : end + 1]
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start != -1:
+                return text[start : i + 1]
     return None
 
 
