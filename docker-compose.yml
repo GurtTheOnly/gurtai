@@ -1,0 +1,22 @@
+version: "3.9"
+
+services:
+  gurtai:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      GURTAI_MODEL_PATH: /app/models/gurtai.gguf
+      GURTAI_N_THREADS: "4"
+      GURTAI_COMMAND_TIMEOUT: "30"
+    volumes:
+      # Mount a model file or let setup.sh download one
+      - ./models:/app/models
+      # Mount a sudoers file if passwordless sudo is configured
+      - /etc/sudoers.d:/etc/sudoers.d:ro
+    # Needed for system interaction — use with caution
+    privileged: false
+    cap_add:
+      - SYS_ADMIN
+    stdin_open: true
+    tty: true

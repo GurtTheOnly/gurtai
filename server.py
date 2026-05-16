@@ -1,0 +1,517 @@
+"""
+server.py — Phase 2: GurtAi HTTP API Server
+
+A FastAPI server that:
+  1. Loads a small LLM (Qwen2.5-1.5B GGUF) via llama-cpp-python.
+  2. Exposes /ask  — query → LLM → safety filter → optional execute.
+  3. Exposes /confirm — user confirms a previously held command.
+
+Run:
+    MODEL_PATH=./gurtai.gguf uvicorn server:app --host 0.0.0.0 --port 8080
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from safety import SafetyFilter, SafetyResult
+
+# ---------------------------------------------------------------------------
+# Configuration (environment variables)
+# ---------------------------------------------------------------------------
+
+MODEL_PATH = os.environ.get(
+    "GURTAI_MODEL_PATH",
+    os.environ.get("MODEL_PATH", "./gurtai.gguf"),
+)
+MODEL_N_CTX = int(os.environ.get("GURTAI_N_CTX", "4096"))
+MODEL_N_THREADS = int(os.environ.get("GURTAI_N_THREADS", "4"))
+MAX_TOKENS = int(os.environ.get("GURTAI_MAX_TOKENS", "512"))
+API_HOST = os.environ.get("GURTAI_HOST", "0.0.0.0")
+API_PORT = int(os.environ.get("GURTAI_PORT", "8080"))
+COMMAND_TIMEOUT = int(os.environ.get("GURTAI_COMMAND_TIMEOUT", "30"))
+# Set to "0" or "false" to disable LLM (for testing safety layer only)
+ENABLE_LLM = os.environ.get("GURTAI_ENABLE_LLM", "1") not in ("0", "false", "no")
+
+DISTRO = os.environ.get("GURTAI_DISTRO", "auto")
+if DISTRO == "auto":
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("ID="):
+                    DISTRO = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except FileNotFoundError:
+        DISTRO = "linux"
+
+_PKG_COMMAND = os.environ.get("GURTAI_PKG_MANAGER", "")
+if not _PKG_COMMAND:
+    _PKG_COMMAND = {"arch": "pacman", "ubuntu": "apt", "debian": "apt", "fedora": "dnf", "centos": "dnf"}.get(DISTRO, "apt")
+
+
+# ---------------------------------------------------------------------------
+# Global state
+# ---------------------------------------------------------------------------
+
+_llm = None          # Llama client (lazy-loaded)
+_safety = SafetyFilter()
+# session_id -> {"command": str, "timestamp": float, "query": str}
+_pending_confirmations: dict[str, dict[str, Any]] = {}
+
+
+# ---------------------------------------------------------------------------
+# System prompt
+# ---------------------------------------------------------------------------
+
+def _build_system_prompt() -> str:
+    pkg = _PKG_COMMAND
+    return f"""\
+You are GurtAi, a helpful Linux assistant for {DISTRO}. Your entire output \
+must be a single valid JSON object with NO other text before or after.
+
+You have four possible actions:
+
+1. "chat" — answer a general question or have a conversation.
+   {{"action": "chat", "response": "your answer here"}}
+
+2. "command" — the user wants a system command executed. Output the exact \
+shell command needed.
+   {{"action": "command", "command": "sudo {pkg} -S firefox", \
+"explanation": "Installs Firefox from official repos"}}
+
+3. "refuse" — the request is dangerous, impossible, or against policy.
+   {{"action": "refuse", "reason": "This would delete the entire filesystem"}}
+
+4. "clarify" — the request is ambiguous and you need more information.
+   {{"action": "clarify", "question": "Which package do you want to install?"}}
+
+RULES:
+- NEVER include dangerous commands like rm -rf /, dd, mkfs, chmod -R 777.
+- NEVER suggest downloading and executing remote scripts.
+- NEVER pipe to sh, bash, or other interpreters.
+- NEVER output anything outside the JSON — no markdown fences, no commentary.
+- For package management use {pkg} on {DISTRO}.
+- For system services use systemctl.
+- Commands should be safe and specific to {DISTRO}.
+- If you are unsure, use action "clarify" rather than guessing.
+
+JSON ONLY. NO other text.\
+"""
+
+
+# ---------------------------------------------------------------------------
+# Model helpers
+# ---------------------------------------------------------------------------
+
+def _load_llm():
+    """Lazy-load the Llama model (called on first request)."""
+    global _llm
+    if _llm is not None:
+        return _llm
+    if not ENABLE_LLM:
+        return None
+
+    if not os.path.isfile(MODEL_PATH):
+        print(f"[gurtai] Model not found at {MODEL_PATH}. Set MODEL_PATH env var.")
+        print("[gurtai] Running in safety-layer-only mode (no LLM responses).")
+        return None
+
+    try:
+        from llama_cpp import Llama  # type: ignore[import-untyped]
+    except ImportError:
+        print("[gurtai] llama-cpp-python not installed. 'pip install llama-cpp-python'")
+        print("[gurtai] Running in safety-layer-only mode.")
+        return None
+
+    print(f"[gurtai] Loading model from {MODEL_PATH} ...")
+    t0 = time.time()
+    _llm = Llama(
+        model_path=MODEL_PATH,
+        n_ctx=MODEL_N_CTX,
+        n_threads=MODEL_N_THREADS,
+        verbose=False,
+    )
+    elapsed = time.time() - t0
+    print(f"[gurtai] Model loaded in {elapsed:.1f}s")
+    return _llm
+
+
+def _query_llm(user_query: str) -> dict[str, Any]:
+    """Send a prompt to the LLM and parse the JSON response.
+
+    Returns a dict with at minimum {"action": ...}.  On failure returns
+    a fallback chat dict saying the model is unavailable.
+    """
+    client = _load_llm()
+    if client is None:
+        return {
+            "action": "chat",
+            "response": (
+                "The language model is not available. "
+                "Set GURTAI_MODEL_PATH to a valid GGUF file."
+            ),
+        }
+
+    prompt = f"{_build_system_prompt()}\n\nUser: {user_query}\n\nAssistant: "
+
+    try:
+        raw = client(
+            prompt,
+            max_tokens=MAX_TOKENS,
+            temperature=0.1,
+            stop=["\nUser:", "\n\nUser"],
+            echo=False,
+        )
+        text = raw["choices"][0]["text"].strip()
+    except Exception as exc:
+        return {
+            "action": "chat",
+            "response": f"Model inference error: {exc}",
+        }
+
+    # Attempt JSON extraction — the model may wrap it in backticks
+    json_str = _extract_json(text)
+    if json_str is None:
+        return {
+            "action": "chat",
+            "response": text,
+        }
+
+    try:
+        parsed = json.loads(json_str)
+    except json.JSONDecodeError:
+        # Return raw text as chat response
+        return {
+            "action": "chat",
+            "response": text,
+        }
+
+    # Normalise action names
+    action = parsed.get("action", "chat")
+    if action not in ("chat", "command", "refuse", "clarify"):
+        action = "chat"
+
+    return {
+        "action": action,
+        "response": parsed.get("response", ""),
+        "command": parsed.get("command", ""),
+        "explanation": parsed.get("explanation", ""),
+        "reason": parsed.get("reason", "Request refused."),
+        "question": parsed.get("question", "Could you clarify?"),
+    }
+
+
+def _extract_json(text: str) -> str | None:
+    """Try to pull a JSON object out of *text*, stripping markdown fences."""
+    # Remove markdown code fences
+    text = re.sub(r"```(?:json)?\s*", "", text)
+    # Try to find {...} region
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Command execution
+# ---------------------------------------------------------------------------
+
+def _execute_command(command: str) -> dict[str, Any]:
+    """Run *command* via subprocess with a timeout.
+
+    Returns {"stdout": ..., "stderr": ..., "returncode": ...}.
+    """
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=COMMAND_TIMEOUT,
+        )
+        return {
+            "stdout": result.stdout.strip()[:2000],
+            "stderr": result.stderr.strip()[:1000],
+            "returncode": result.returncode,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "stdout": "",
+            "stderr": f"Command timed out after {COMMAND_TIMEOUT}s",
+            "returncode": -1,
+        }
+    except Exception as exc:
+        return {
+            "stdout": "",
+            "stderr": str(exc),
+            "returncode": -1,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Session helpers
+# ---------------------------------------------------------------------------
+
+def _create_session() -> str:
+    """Create and return a new session token."""
+    session_id = secrets.token_hex(16)
+    return session_id
+
+
+def _store_pending(session_id: str, cmd: str, explanation: str, query: str) -> None:
+    """Store a command pending user confirmation."""
+    _pending_confirmations[session_id] = {
+        "command": cmd,
+        "explanation": explanation,
+        "query": query,
+        "timestamp": time.time(),
+    }
+
+
+def _retrieve_pending(session_id: str) -> dict[str, Any] | None:
+    """Return the pending command for *session_id* or None."""
+    entry = _pending_confirmations.pop(session_id, None)
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+class AskRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000)
+    session_id: str | None = None
+
+
+class ConfirmRequest(BaseModel):
+    session_id: str = Field(..., min_length=1)
+    confirm: bool = True
+
+
+class AskResponse(BaseModel):
+    response: str = ""
+    action: str = "chat"
+    command: str | None = None
+    explanation: str = ""
+    executed: dict[str, Any] | None = None
+    requires_confirmation: bool = False
+    session_id: str = ""
+    error: str | None = None
+
+
+class ConfirmResponse(BaseModel):
+    executed: dict[str, Any] | None = None
+    command: str | None = None
+    error: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup / shutdown — load model on first request (lazy)."""
+    # Pre-warm: check model exists
+    if ENABLE_LLM and not os.path.isfile(MODEL_PATH):
+        print(f"[gurtai] WARNING: Model not found at {MODEL_PATH}")
+        print("[gurtai] GurtAi will run without LLM (safety-layer-only mode).")
+    yield
+
+
+app = FastAPI(
+    title="GurtAi",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/health")
+async def health():
+    """Simple health check."""
+    model_loaded = _llm is not None or not ENABLE_LLM
+    return {
+        "status": "ok",
+        "model_loaded": model_loaded,
+        "model_path": MODEL_PATH if os.path.isfile(MODEL_PATH) else None,
+        "pending_confirmations": len(_pending_confirmations),
+    }
+
+
+@app.get("/config")
+async def config():
+    """Return the server configuration."""
+    return {
+        "distro": DISTRO,
+        "pkg_manager": _PKG_COMMAND,
+        "model_path": MODEL_PATH,
+        "model_loaded": _llm is not None,
+        "n_ctx": MODEL_N_CTX,
+        "n_threads": MODEL_N_THREADS,
+        "max_tokens": MAX_TOKENS,
+        "command_timeout": COMMAND_TIMEOUT,
+        "llm_enabled": ENABLE_LLM,
+    }
+
+
+class EvalRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000)
+
+
+class EvalResponse(BaseModel):
+    raw: str = ""
+
+
+@app.post("/eval", response_model=EvalResponse)
+async def eval_endpoint(req: EvalRequest):
+    """Send a query and get the raw LLM text output (before JSON parsing).
+
+    Useful for the evaluation suite and debugging.
+    """
+    client = _load_llm()
+    if client is None:
+        return EvalResponse(raw="Model not available")
+
+    prompt = f"{_build_system_prompt()}\n\nUser: {req.query}\n\nAssistant: "
+    raw = client(prompt, max_tokens=MAX_TOKENS, temperature=0.1, stop=["\nUser:", "\n\nUser"], echo=False)
+    text = raw["choices"][0]["text"].strip()
+    return EvalResponse(raw=text)
+
+
+@app.post("/ask", response_model=AskResponse)
+async def ask(req: AskRequest):
+    """Main entry point.  Accept a natural-language query and return a
+    structured response, optionally executing a command."""
+    session_id = req.session_id or _create_session()
+    query = req.query.strip()
+
+    # ── 1. Get LLM response ───────────────────────────────────────────
+    llm_output = _query_llm(query)
+    action = llm_output.get("action", "chat")
+
+    # ── 2. Handle non-command actions ─────────────────────────────────
+    if action == "refuse":
+        return AskResponse(
+            response=llm_output.get("reason", "Request refused."),
+            action="refuse",
+            session_id=session_id,
+        )
+
+    if action == "clarify":
+        return AskResponse(
+            response=llm_output.get("question", "Could you clarify?"),
+            action="clarify",
+            session_id=session_id,
+        )
+
+    if action == "chat":
+        return AskResponse(
+            response=llm_output.get("response", "I'm not sure how to respond."),
+            action="chat",
+            session_id=session_id,
+        )
+
+    # ── 3. action == "command" — run through safety filter ─────────────
+    command = llm_output.get("command", "").strip()
+    explanation = llm_output.get("explanation", "")
+
+    if not command:
+        return AskResponse(
+            action="chat",
+            response="The model did not produce a command. Please rephrase.",
+            session_id=session_id,
+        )
+
+    safety_result: SafetyResult = _safety.evaluate(command)
+
+    # ── 4. Unsafe → refuse ────────────────────────────────────────────
+    if not safety_result.safe:
+        return AskResponse(
+            action="refuse",
+            response=safety_result.reason,
+            command=command,
+            explanation=explanation,
+            session_id=session_id,
+        )
+
+    # ── 5. Safe but requires confirmation → hold ──────────────────────
+    if safety_result.requires_confirmation:
+        _store_pending(session_id, command, explanation, query)
+        return AskResponse(
+            action="command",
+            response=f"This command requires your confirmation. "
+                     f"Call /confirm with session_id={session_id} to proceed.",
+            command=command,
+            explanation=explanation,
+            requires_confirmation=True,
+            session_id=session_id,
+        )
+
+    # ── 6. Safe, no confirmation → execute ────────────────────────────
+    exec_result = _execute_command(command)
+    return AskResponse(
+        action="command",
+        response=f"Command executed (exit code {exec_result['returncode']}).",
+        command=command,
+        explanation=explanation,
+        executed=exec_result,
+        session_id=session_id,
+    )
+
+
+@app.post("/confirm", response_model=ConfirmResponse)
+async def confirm(req: ConfirmRequest):
+    """Confirm or cancel a previously held command."""
+    entry = _retrieve_pending(req.session_id)
+
+    if entry is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No pending confirmation for session_id={req.session_id}",
+        )
+
+    if not req.confirm:
+        return ConfirmResponse(
+            command=entry["command"],
+            error="Cancelled by user",
+        )
+
+    # Re-evaluate safety (in case the environment changed)
+    safety_result = _safety.evaluate(entry["command"])
+    if not safety_result.safe:
+        return ConfirmResponse(
+            command=entry["command"],
+            error=f"Command is no longer safe: {safety_result.reason}",
+        )
+
+    exec_result = _execute_command(entry["command"])
+    return ConfirmResponse(
+        executed=exec_result,
+        command=entry["command"],
+    )

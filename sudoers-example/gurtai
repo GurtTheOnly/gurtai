@@ -1,0 +1,20 @@
+# GurtAi — passwordless sudo for safe system operations
+#
+# Usage:
+#   sudo cp sudoers-example/gurtai /etc/sudoers.d/gurtai
+#   sudo chmod 440 /etc/sudoers.d/gurtai
+#
+# Security notes:
+# - Only the specific commands listed below get passwordless access
+# - The safety layer in GurtAi still blocks dangerous commands
+# - Package removals still require explicit /confirm approval
+# - Adjust the path if your pacman/systemctl are elsewhere (run `which pacman`)
+
+# Allow package operations
+gurt ALL=(ALL) NOPASSWD: /usr/bin/pacman
+
+# Allow service management
+gurt ALL=(ALL) NOPASSWD: /usr/bin/systemctl
+
+# Allow systemd-journald log reading
+gurt ALL=(ALL) NOPASSWD: /usr/bin/journalctl
