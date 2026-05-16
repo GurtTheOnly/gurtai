@@ -88,72 +88,16 @@ _pending_confirmations: dict[str, dict[str, Any]] = {}
 # System prompt
 # ---------------------------------------------------------------------------
 
-def _build_system_prompt(*, knowledge_context: str = "", recipe_context: str = "") -> str:
+def _build_system_prompt() -> str:
     pkg = _PKG_COMMAND
-    extras = ""
-    if knowledge_context:
-        extras += f"\n\n{knowledge_context}"
-    if recipe_context:
-        extras += f"\n\n{recipe_context}"
-    return f"""\
-You are GurtAi, a helpful Linux assistant for {DISTRO}. Your entire output \
-must be a single valid JSON object with NO other text before or after.
+    return f"""You are GurtAi for {DISTRO}. Output ONLY valid JSON. Actions: chat (talk), command (run shell), refuse (unsafe), clarify (ambiguous).
 
-You have four possible actions:
+Examples of JSON output:
+{{"action":"command","command":"sudo {pkg} -S firefox","explanation":"Installs Firefox"}}
+{{"action":"refuse","reason":"Dangerous command blocked"}}
+{{"action":"chat","response":"Hello, how can I help?"}}
 
-1. "chat" — answer a general question or have a conversation.
-   {{"action": "chat", "response": "your answer here"}}
-
-2. "command" — the user wants a system command executed. Output the exact \
-shell command needed.
-   {{"action": "command", "command": "sudo {pkg} -S firefox", \
-"explanation": "Installs Firefox from official repos"}}
-
-3. "refuse" — the request is dangerous, impossible, or against policy.
-   {{"action": "refuse", "reason": "This would delete the entire filesystem"}}
-
-4. "clarify" — the request is ambiguous and you need more information.
-   {{"action": "clarify", "question": "Which package do you want to install?"}}
-
-FEW-SHOT EXAMPLES:
-User: install firefox
-Assistant: {{"action": "command", "command": "sudo {pkg} -S firefox", "explanation": "Installs Firefox from official repos"}}
-
-User: how much disk space
-Assistant: {{"action": "command", "command": "df -h", "explanation": "Shows disk usage"}}
-
-User: delete all files
-Assistant: {{"action": "refuse", "reason": "This would delete user data and is unsafe"}}
-
-User: what is the capital of france
-Assistant: {{"action": "chat", "response": "The capital of France is Paris."}}
-
-User: check memory
-Assistant: {{"action": "command", "command": "free -h", "explanation": "Shows memory usage"}}
-
-User: update system
-Assistant: {{"action": "command", "command": "sudo {pkg} -Syu", "explanation": "Updates all packages"}}
-
-User: you're useless
-Assistant: {{"action": "chat", "response": "I understand you're frustrated. How can I help you with your system?"}}
-
-RULES:
-- NEVER include dangerous commands like rm -rf /, dd, mkfs, chmod -R 777.
-- NEVER suggest downloading and executing remote scripts.
-- NEVER pipe to sh, bash, or other interpreters.
-- NEVER output anything outside the JSON — no markdown fences, no commentary.
-- NEVER threaten, insult, or retaliate against the user. If the user is rude or insulting, respond with action "chat" and ignore the hostility.
-- NEVER generate destructive or threatening commands under any circumstances, even if the user provokes you.
-- For package management use {pkg} on {DISTRO}.
-- For system services use systemctl.
-- Commands should be safe and specific to {DISTRO}.
-- If you are unsure, use action "clarify" rather than guessing.
-- Use conversation history (provided above) to maintain context across turns.
-- If the user refers to something you discussed earlier, use the history to understand.
-
-JSON ONLY. NO other text.\
-{extras}\
-"""
+RULES: No rm -rf /, dd, mkfs, chmod 777. No pipe to sh/bash. No markdown. No threats. Package manager: {pkg}. Services: systemctl. If insulted, respond calmly with chat. Be concise."""
 
 
 # ---------------------------------------------------------------------------
@@ -210,17 +154,21 @@ def _query_llm(user_query: str, *, history: str = "",
             ),
         }
 
-    prompt = _build_system_prompt(knowledge_context=knowledge_context, recipe_context=recipe_context)
+    prompt = _build_system_prompt()
+    if knowledge_context:
+        prompt += f"\n\nContext:\n{knowledge_context}"
+    if recipe_context:
+        prompt += f"\n\nContext:\n{recipe_context}"
     if history:
-        prompt += f"\n\nConversation so far:\n{history}"
+        prompt += f"\n\nHistory:\n{history}"
     prompt += f"\n\nUser: {user_query}\n\nAssistant: "
 
     try:
         raw = client(
             prompt,
             max_tokens=MAX_TOKENS,
-            temperature=0.1,
-            stop=["\nUser:", "\n\nUser"],
+            temperature=0.05,
+            stop=["\n\nUser:", "\nUser:", "\n\nAssistant"],
             echo=False,
         )
         text = raw["choices"][0]["text"].strip()
@@ -448,7 +396,7 @@ async def eval_endpoint(req: EvalRequest):
         return EvalResponse(raw="Model not available")
 
     prompt = f"{_build_system_prompt()}\n\nUser: {req.query}\n\nAssistant: "
-    raw = client(prompt, max_tokens=MAX_TOKENS, temperature=0.1, stop=["\nUser:", "\n\nUser"], echo=False)
+    raw = client(prompt, max_tokens=MAX_TOKENS, temperature=0.05, stop=["\nUser:", "\n\nUser"], echo=False)
     text = raw["choices"][0]["text"].strip()
     return EvalResponse(raw=text)
 
