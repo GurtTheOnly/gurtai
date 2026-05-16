@@ -1,0 +1,16 @@
+# GurtAi — core dependencies
+# Install: pip install -r requirements.txt
+
+# Web framework
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+
+# LLM inference (optional — server runs in safety-only mode without it)
+# llama-cpp-python often needs platform-specific builds; see:
+#   https://github.com/abetlen/llama-cpp-python
+# For CPU-only (AVX2):
+#   pip install llama-cpp-python --force-reinstall --no-cache-dir
+llama-cpp-python>=0.2.70
+
+# Pydantic is bundled with FastAPI; pin for clarity
+pydantic>=2.0.0
