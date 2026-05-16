@@ -30,6 +30,11 @@
   .msg.assistant .output { background: #0d1117; padding: 6px 10px; border-radius: 4px; font-family: monospace; font-size: 12px; margin-top: 4px; color: #8b949e; max-height: 200px; overflow-y: auto; }
   .msg.assistant .refuse { color: #f85149; }
   .msg.assistant .confirm { color: #d29922; }
+  .msg-actions { display: flex; gap: 6px; margin-top: 6px; }
+  .msg-actions button { background: none; border: 1px solid #30363d; color: #8b949e; padding: 2px 8px; border-radius: 4px; cursor: pointer; font-size: 11px; }
+  .msg-actions button:hover { border-color: #58a6ff; color: #c9d1d9; }
+  .msg-actions button.active-good { border-color: #3fb950; color: #3fb950; }
+  .msg-actions button.active-bad { border-color: #f85149; color: #f85149; }
   #input-area { padding: 12px 24px; border-top: 1px solid #21262d; display: flex; gap: 8px; flex-shrink: 0; }
   #input { flex: 1; padding: 10px 14px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #c9d1d9; font-size: 14px; outline: none; }
   #input:focus { border-color: #58a6ff; }
@@ -92,26 +97,54 @@ const statusText = document.getElementById('status-text');
 const sidebar = document.getElementById('sidebar');
 const sessionList = document.getElementById('session-list');
 
+let lastAssistantEl = null;
+
 function addMsg(role, content, extra = '') {
   const el = document.getElementById('welcome');
   if (el) el.remove();
   const div = document.createElement('div');
   div.className = `msg ${role}`;
-  if (role === 'assistant') {
-    let html = `<div class="label">GurtAi</div>`;
-    if (extra.action) html += `<div class="action">${extra.action}</div>`;
-    if (content) html += `<div>${escapeHtml(content)}</div>`;
-    if (extra.command) html += `<div class="cmd">$ ${escapeHtml(extra.command)}</div>`;
-    if (extra.reason) html += `<div class="refuse">${escapeHtml(extra.reason)}</div>`;
-    if (extra.confirm) html += `<div class="confirm">${escapeHtml(extra.confirm)}</div>`;
-    if (extra.stdout) html += `<div class="output">${escapeHtml(extra.stdout)}</div>`;
-    if (extra.stderr) html += `<div class="output" style="color:#f85149">${escapeHtml(extra.stderr)}</div>`;
-    div.innerHTML = html;
-  } else {
+    if (role === 'assistant') {
+      let html = `<div class="label">GurtAi</div>`;
+      if (extra.action) html += `<div class="action">${extra.action}</div>`;
+      if (content) html += `<div>${escapeHtml(content)}</div>`;
+      if (extra.command) html += `<div class="cmd">$ ${escapeHtml(extra.command)}</div>`;
+      if (extra.reason) html += `<div class="refuse">${escapeHtml(extra.reason)}</div>`;
+      if (extra.confirm) html += `<div class="confirm">${escapeHtml(extra.confirm)}</div>`;
+      if (extra.stdout) html += `<div class="output">${escapeHtml(extra.stdout)}</div>`;
+      if (extra.stderr) html += `<div class="output" style="color:#f85149">${escapeHtml(extra.stderr)}</div>`;
+      html += `<div class="msg-actions" data-sid="${sessionId || ''}">
+        <button class="fb-good" title="Good response">👍</button>
+        <button class="fb-bad" title="Bad response">👎</button>
+      </div>`;
+      div.innerHTML = html;
+      lastAssistantEl = div;
+    } else {
     div.textContent = content;
   }
   chat.appendChild(div);
+  // Feedback buttons
+  setTimeout(() => {
+    const goodBtn = div.querySelector('.fb-good');
+    const badBtn = div.querySelector('.fb-bad');
+    if (goodBtn) goodBtn.onclick = () => sendFeedback(5, '');
+    if (badBtn) badBtn.onclick = () => {
+      const correction = prompt('What should GurtAi have done? (optional)');
+      sendFeedback(1, correction || '');
+    };
+  }, 0);
   chat.scrollTop = chat.scrollHeight;
+}
+
+async function sendFeedback(rating, correction) {
+  if (!sessionId) { return; }
+  try {
+    await fetch(`${BASE}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, rating, correction }),
+    });
+  } catch {}
 }
 
 function escapeHtml(s) {

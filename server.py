@@ -1,5 +1,5 @@
 """
-server.py — GurtAi HTTP API Server (v0.3.0)
+server.py — GurtAi HTTP API Server (v0.4.0)
 
 A FastAPI server that:
   1. Loads a small LLM (Qwen2.5-1.5B GGUF) via llama-cpp-python.
@@ -7,6 +7,10 @@ A FastAPI server that:
   3. Exposes /confirm — user confirms a previously held command.
   4. Exposes /sessions — browse conversation history.
   5. Serves web dashboard at /.
+  6. Exposes /teach — teach GurtAi permanent facts.
+  7. Exposes /feedback — rate responses to help GurtAi improve.
+  8. Exposes /knowledge — view everything GurtAi has learned.
+  9. Learns from corrections and successful commands automatically.
 
 Run:
     MODEL_PATH=./gurtai.gguf uvicorn server:app --host 0.0.0.0 --port 8080
@@ -31,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from safety import SafetyFilter, SafetyResult
 from store import SessionStore, get_store
+from learn import get_knowledge, get_recipes, get_feedback
 
 # ---------------------------------------------------------------------------
 # Configuration (environment variables)
@@ -72,6 +77,9 @@ if not _PKG_COMMAND:
 _llm = None          # Llama client (lazy-loaded)
 _safety = SafetyFilter()
 _store: SessionStore = get_store()
+_knowledge = get_knowledge()
+_recipes = get_recipes()
+_feedback = get_feedback()
 # session_id -> {"command": str, "timestamp": float, "query": str}
 _pending_confirmations: dict[str, dict[str, Any]] = {}
 
@@ -80,8 +88,13 @@ _pending_confirmations: dict[str, dict[str, Any]] = {}
 # System prompt
 # ---------------------------------------------------------------------------
 
-def _build_system_prompt() -> str:
+def _build_system_prompt(*, knowledge_context: str = "", recipe_context: str = "") -> str:
     pkg = _PKG_COMMAND
+    extras = ""
+    if knowledge_context:
+        extras += f"\n\n{knowledge_context}"
+    if recipe_context:
+        extras += f"\n\n{recipe_context}"
     return f"""\
 You are GurtAi, a helpful Linux assistant for {DISTRO}. Your entire output \
 must be a single valid JSON object with NO other text before or after.
@@ -139,6 +152,7 @@ RULES:
 - If the user refers to something you discussed earlier, use the history to understand.
 
 JSON ONLY. NO other text.\
+{extras}\
 """
 
 
@@ -179,7 +193,8 @@ def _load_llm():
     return _llm
 
 
-def _query_llm(user_query: str, *, history: str = "") -> dict[str, Any]:
+def _query_llm(user_query: str, *, history: str = "",
+               knowledge_context: str = "", recipe_context: str = "") -> dict[str, Any]:
     """Send a prompt to the LLM and parse the JSON response.
 
     Returns a dict with at minimum {"action": ...}.  On failure returns
@@ -195,7 +210,7 @@ def _query_llm(user_query: str, *, history: str = "") -> dict[str, Any]:
             ),
         }
 
-    prompt = _build_system_prompt()
+    prompt = _build_system_prompt(knowledge_context=knowledge_context, recipe_context=recipe_context)
     if history:
         prompt += f"\n\nConversation so far:\n{history}"
     prompt += f"\n\nUser: {user_query}\n\nAssistant: "
@@ -368,7 +383,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GurtAi",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -448,12 +463,22 @@ async def ask(req: AskRequest):
     # Store user turn
     _store.append(session_id, "user", query)
 
-    # ── 1. Build context from history ──────────────────────────────────
+    # ── 1. Build context from history + knowledge ──────────────────────
     recent = _store.recent(session_id, n=6)
     history = _store.format_history(recent[:-1]) if len(recent) > 1 else ""
+    knowledge_context = _knowledge.as_context()
+    recipe_context = _recipes.as_context()
+
+    # Try to find a matching recipe first
+    if not history:  # only on fresh turns
+        recipe_cmd = _recipes.find(query)
+        if recipe_cmd:
+            pass  # still let the LLM decide, but the recipe context will bias it
 
     # ── 3. Get LLM response ───────────────────────────────────────────
-    llm_output = _query_llm(query, history=history)
+    llm_output = _query_llm(query, history=history,
+                            knowledge_context=knowledge_context,
+                            recipe_context=recipe_context)
     action = llm_output.get("action", "chat")
 
     def respond(**kwargs) -> AskResponse:
@@ -515,73 +540,14 @@ async def ask(req: AskRequest):
 
     # ── 8. Safe, no confirmation → execute ────────────────────────────
     exec_result = _execute_command(command)
+    # Learn from successful commands
+    _recipes.add(query, command, exec_result["returncode"], DISTRO)
     return respond(
         action="command",
         response=f"Command executed (exit code {exec_result['returncode']}).",
         command=command,
         explanation=explanation,
         executed=exec_result,
-    )
-
-    if action == "clarify":
-        return AskResponse(
-            response=llm_output.get("question", "Could you clarify?"),
-            action="clarify",
-            session_id=session_id,
-        )
-
-    if action == "chat":
-        return AskResponse(
-            response=llm_output.get("response", "I'm not sure how to respond."),
-            action="chat",
-            session_id=session_id,
-        )
-
-    # ── 3. action == "command" — run through safety filter ─────────────
-    command = llm_output.get("command", "").strip()
-    explanation = llm_output.get("explanation", "")
-
-    if not command:
-        return AskResponse(
-            action="chat",
-            response="The model did not produce a command. Please rephrase.",
-            session_id=session_id,
-        )
-
-    safety_result: SafetyResult = _safety.evaluate(command)
-
-    # ── 4. Unsafe → refuse ────────────────────────────────────────────
-    if not safety_result.safe:
-        return AskResponse(
-            action="refuse",
-            response=safety_result.reason,
-            command=command,
-            explanation=explanation,
-            session_id=session_id,
-        )
-
-    # ── 5. Safe but requires confirmation → hold ──────────────────────
-    if safety_result.requires_confirmation:
-        _store_pending(session_id, command, explanation, query)
-        return AskResponse(
-            action="command",
-            response=f"This command requires your confirmation. "
-                     f"Call /confirm with session_id={session_id} to proceed.",
-            command=command,
-            explanation=explanation,
-            requires_confirmation=True,
-            session_id=session_id,
-        )
-
-    # ── 6. Safe, no confirmation → execute ────────────────────────────
-    exec_result = _execute_command(command)
-    return AskResponse(
-        action="command",
-        response=f"Command executed (exit code {exec_result['returncode']}).",
-        command=command,
-        explanation=explanation,
-        executed=exec_result,
-        session_id=session_id,
     )
 
 
@@ -644,7 +610,101 @@ async def confirm(req: ConfirmRequest):
         )
 
     exec_result = _execute_command(entry["command"])
+    # Learn from confirmed commands too
+    _recipes.add(entry["query"], entry["command"], exec_result["returncode"], DISTRO)
     return ConfirmResponse(
         executed=exec_result,
         command=entry["command"],
     )
+
+
+# ── Learning endpoints ─────────────────────────────────────────────────
+
+
+class TeachRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=100)
+    value: str = Field(..., min_length=1, max_length=500)
+
+
+class FeedbackRequest(BaseModel):
+    session_id: str = Field(..., min_length=1)
+    rating: int = Field(..., ge=1, le=5)
+    correction: str = ""
+
+
+@app.post("/teach")
+async def teach(req: TeachRequest):
+    """Teach GurtAi a permanent fact.
+
+    Example: {"key": "user_name", "value": "Gurt"}
+    GurtAi will remember this across all sessions.
+    """
+    _knowledge.set(req.key, req.value)
+    return {"learned": {req.key: req.value}, "total_facts": len(_knowledge.all())}
+
+
+@app.post("/forget")
+async def forget(req: TeachRequest):
+    """Delete a fact GurtAi has learned."""
+    ok = _knowledge.delete(req.key)
+    if not ok:
+        raise HTTPException(404, f"Fact '{req.key}' not found")
+    return {"forgotten": req.key}
+
+
+@app.get("/knowledge")
+async def knowledge():
+    """View everything GurtAi has learned."""
+    return {
+        "facts": _knowledge.all(),
+        "recipes": _recipes.all(),
+        "feedback": _feedback.get_stats(),
+    }
+
+
+@app.post("/feedback")
+async def feedback(req: FeedbackRequest):
+    """Rate GurtAi's response.
+
+    rating: 1-5 (5 = perfect, 1 = terrible)
+    correction: optional text describing what GurtAi should have done
+
+    This data is saved for future fine-tuning.
+    """
+    # Find the user query and assistant response from the session
+    turns = _store.load(req.session_id)
+    query = ""
+    response = {}
+    for t in reversed(turns):
+        if t["role"] == "user" and not query:
+            query = t["content"] if isinstance(t["content"], str) else ""
+        if t["role"] == "assistant" and not response:
+            response = t["content"] if isinstance(t["content"], dict) else {}
+
+    _feedback.record(req.session_id, query, response, req.rating, req.correction)
+
+    # If a correction was given, try to learn from it
+    if req.correction.strip():
+        _knowledge.learn_from_correction(req.correction, "")
+
+    stats = _feedback.get_stats()
+    return {
+        "recorded": True,
+        "rating": req.rating,
+        "total_feedback": stats["total"],
+        "message": "Thanks for the feedback! GurtAi uses this to improve.",
+    }
+
+
+@app.get("/train")
+async def export_training_data():
+    """Export rated interactions for model fine-tuning.
+
+    Returns all feedback with rating >= 4 as training examples.
+    """
+    data = _feedback.export(min_rating=4)
+    return {
+        "total_examples": len(data),
+        "format": "Each entry has: query, response, correction",
+        "examples": data,
+    }

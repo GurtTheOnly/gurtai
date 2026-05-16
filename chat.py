@@ -114,6 +114,14 @@ def print_msg(role: str, text: str, color: str, extra: str = ""):
         print(f"  {C.grey}{extra}{C.reset}")
 
 
+def short_feedback(session_id: str, rating: int, correction: str = ""):
+    """Send feedback without prompting."""
+    try:
+        rpc("/feedback", {"session_id": session_id, "rating": rating, "correction": correction})
+    except Exception:
+        pass
+
+
 def handle_response(resp: dict[str, Any]):
     action = resp.get("action", "chat")
 
@@ -195,10 +203,43 @@ def main():
             break
 
         if line == "/help":
-            print(f"  {C.grey}/confirm    — approve held command{C.reset}")
-            print(f"  {C.grey}/cancel     — reject held command{C.reset}")
-            print(f"  {C.grey}/status     — server health + budget{C.reset}")
-            print(f"  {C.grey}/exit       — quit{C.reset}")
+            print(f"  {C.grey}/teach <k> <v> — teach GurtAi a fact (e.g. /teach user_name Gurt){C.reset}")
+            print(f"  {C.grey}/knowledge     — see what GurtAi has learned{C.reset}")
+            print(f"  {C.grey}/confirm       — approve held command{C.reset}")
+            print(f"  {C.grey}/cancel        — reject held command{C.reset}")
+            print(f"  {C.grey}/status        — server health + budget{C.reset}")
+            print(f"  {C.grey}/exit          — quit{C.reset}")
+            continue
+
+        if line.startswith("/teach "):
+            parts = line[len("/teach "):].split(" ", 1)
+            if len(parts) == 2:
+                try:
+                    r = rpc("/teach", {"key": parts[0], "value": parts[1]})
+                    print(f"  {C.green}Learned: {parts[0]} = {parts[1]}{C.reset}")
+                except Exception as e:
+                    print(f"  {C.red}{e}{C.reset}")
+            else:
+                print(f"  {C.yellow}Usage: /teach <key> <value>{C.reset}")
+            continue
+
+        if line == "/knowledge":
+            try:
+                r = rpc("/knowledge")
+                facts = r.get("facts", {})
+                recipes = r.get("recipes", [])
+                stats = r.get("feedback", {})
+                if facts:
+                    print(f"  {C.cyan}Things I know:{C.reset}")
+                    for k, v in facts.items():
+                        print(f"    {C.grey}{k}:{C.reset} {v}")
+                if recipes:
+                    print(f"  {C.cyan}Recipes learned:{C.reset}")
+                    for rec in recipes[-5:]:
+                        print(f"    {C.grey}\"{rec['query']}\" →{C.reset} {rec['command']}")
+                print(f"  {C.grey}Feedback: {stats.get('total', 0)} total, {stats.get('positive', 0)} positive{C.reset}")
+            except Exception as e:
+                print(f"  {C.red}{e}{C.reset}")
             continue
 
         if line == "/status":
