@@ -43,7 +43,7 @@ ACCENT = fg("#9d7cd8")
 BORDER = fg("#484848")
 INFO = CYAN
 DARK_RED = fg("#993333")
-BOX_BG = bg("#141414")
+BOX_BG = bg("#333333")
 
 messages: list[dict] = []
 input_text = ""
