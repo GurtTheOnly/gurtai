@@ -201,6 +201,11 @@ def draw():
         else:
             body.append(f"{' ' * pad}{s}")
 
+    last_user = -1
+    for i, msg in enumerate(visible):
+        if msg.get("role") == "user":
+            last_user = i
+
     body = []
     for midx, msg in enumerate(visible):
         role = msg.get("role", "")
@@ -222,10 +227,10 @@ def draw():
         if extra:
             for w in _wrap(extra, cw - 6):
                 add_line(f"  {MUTED}\u2502{R}  {MUTED}{w}{R}", bg=has_box)
+        if midx == last_user:
+            add_line(f"  {MUTED}{I}Gurt is always here for you{R}", bg=True)
         if midx < len(visible) - 1:
             add_line("")
-
-    add_line(f"  {MUTED}{I}Gurt is always here for you{R}")
 
     if len(body) > msg_slots:
         body = body[-msg_slots:]
