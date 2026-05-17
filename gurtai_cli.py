@@ -154,8 +154,8 @@ def draw():
     budget_state = read_budget()
     cols, rows = ts()
 
-    content_w = int(cols * 0.75)
-    content_w = max(min(content_w, cols - 8), 64)
+    content_w = int(cols * 0.2)
+    content_w = max(min(content_w, cols - 8), 40)
     pad = (cols - content_w) // 2
     cw = content_w - 6
 
