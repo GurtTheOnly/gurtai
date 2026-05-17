@@ -27,6 +27,10 @@ def fg(h):
     r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
     return f"\033[38;2;{r};{g};{b}m"
 
+def bg(h):
+    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+    return f"\033[48;2;{r};{g};{b}m"
+
 PRIMARY = fg("#fab283")
 TEXT = fg("#eeeeee")
 MUTED = fg("#808080")
@@ -38,6 +42,8 @@ CYAN = fg("#56b6c2")
 ACCENT = fg("#9d7cd8")
 BORDER = fg("#484848")
 INFO = CYAN
+DARK_RED = fg("#993333")
+BOX_BG = bg("#080808")
 
 messages: list[dict] = []
 input_text = ""
@@ -183,32 +189,44 @@ def draw():
     msg_slots = rows - 4
     visible = messages[-msg_slots:] if len(messages) > msg_slots else messages
 
-    body = []
+    def boxify(s):
+        if not s:
+            return f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}"
+        v = vis(s)
+        fill = max(0, content_w - v)
+        safe = s.replace(R, f"{R}{BOX_BG}")
+        return f"{' ' * pad}{BOX_BG}{safe}{' ' * fill}{R}"
+
+    raw_body = []
     for midx, msg in enumerate(visible):
         role = msg.get("role", "")
         text = msg.get("text", "")
         extra = msg.get("extra", "")
-        rail = PRIMARY if role == "user" else (BLUE if role == "assistant" else MUTED)
+        rail = PRIMARY if role == "user" else (DARK_RED if role == "assistant" else MUTED)
         rendered = render_md(text)
         wrapped = _wrap(rendered, cw - 6)
         first_para = True
         for w in wrapped:
             if not w.strip():
-                body.append(f"{' ' * pad}  {rail}\u2502{R}  ")
+                raw_body.append(f"  {rail}\u2502{R}  ")
                 first_para = True
                 continue
             rl = rail + ("\u2502" if first_para else " ")
             first_para = False
-            body.append(f"{' ' * pad}  {rl}{R}  {w}")
+            raw_body.append(f"  {rl}{R}  {w}")
         if extra:
             for w in _wrap(extra, cw - 6):
-                body.append(f"{' ' * pad}  {MUTED}\u2502{R}  {MUTED}{w}{R}")
+                raw_body.append(f"  {MUTED}\u2502{R}  {MUTED}{w}{R}")
         if midx < len(visible) - 1:
-            body.append("")
+            raw_body.append("")
 
-    body = body[:msg_slots]
+    raw_body.append(f"  {MUTED}{I}Gurt is always here for you{R}")
+
+    body = [boxify(l) for l in raw_body]
+    if len(body) > msg_slots:
+        body = body[-msg_slots:]
     while len(body) < msg_slots:
-        body.append("")
+        body.append(f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}")
 
     mi = cw - 4
     d = input_text[-mi:] if len(input_text) > mi else input_text
@@ -252,7 +270,7 @@ def main():
 
     signal.signal(signal.SIGWINCH, lambda *_: None)
     start_server()
-    add_msg("assistant", "Hey cutie, we got some work to do here \u2014 what you wanna start with?")
+    add_msg("assistant", "hey your little Gurtie well help you!")
     draw()
 
     while running:
