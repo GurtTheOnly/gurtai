@@ -189,40 +189,44 @@ def draw():
     msg_slots = rows - 4
     visible = messages[-msg_slots:] if len(messages) > msg_slots else messages
 
-    def boxify(s):
+    def add_line(s, bg=False):
         if not s:
-            return f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}"
-        v = vis(s)
-        fill = max(0, content_w - v)
-        safe = s.replace(R, f"{R}{BOX_BG}")
-        return f"{' ' * pad}{BOX_BG}{safe}{' ' * fill}{R}"
+            body.append(f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}" if bg else "")
+            return
+        if bg:
+            v = vis(s)
+            fill = max(0, content_w - v)
+            safe = s.replace(R, f"{R}{BOX_BG}")
+            body.append(f"{' ' * pad}{BOX_BG}{safe}{' ' * fill}{R}")
+        else:
+            body.append(f"{' ' * pad}{s}")
 
-    raw_body = []
+    body = []
     for midx, msg in enumerate(visible):
         role = msg.get("role", "")
         text = msg.get("text", "")
         extra = msg.get("extra", "")
         rail = PRIMARY if role == "user" else (DARK_RED if role == "assistant" else MUTED)
+        has_box = (role == "user")
         rendered = render_md(text)
         wrapped = _wrap(rendered, cw - 6)
         first_para = True
         for w in wrapped:
             if not w.strip():
-                raw_body.append(f"  {rail}\u2502{R}  ")
+                add_line(f"  {rail}\u2502{R}  ", bg=has_box)
                 first_para = True
                 continue
             rl = rail + ("\u2502" if first_para else " ")
             first_para = False
-            raw_body.append(f"  {rl}{R}  {w}")
+            add_line(f"  {rl}{R}  {w}", bg=has_box)
         if extra:
             for w in _wrap(extra, cw - 6):
-                raw_body.append(f"  {MUTED}\u2502{R}  {MUTED}{w}{R}")
+                add_line(f"  {MUTED}\u2502{R}  {MUTED}{w}{R}", bg=has_box)
         if midx < len(visible) - 1:
-            raw_body.append("")
+            add_line("")
 
-    raw_body.append(f"  {MUTED}{I}Gurt is always here for you{R}")
+    add_line(f"  {MUTED}{I}Gurt is always here for you{R}")
 
-    body = [boxify(l) for l in raw_body]
     if len(body) > msg_slots:
         body = body[-msg_slots:]
     while len(body) < msg_slots:
