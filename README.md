@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue">
   <img src="https://img.shields.io/badge/python-3.10%2B-blue">
   <img src="https://img.shields.io/badge/distro-Arch%20|%20Ubuntu%20|%20Debian%20|%20Fedora-brightgreen">
-  <img src="https://img.shields.io/badge/model-Qwen2.5--1.5B-orange">
+  <img src="https://img.shields.io/badge/model-GurtAPI-orange">
 </p>
 
 ---

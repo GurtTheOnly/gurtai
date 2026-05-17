@@ -47,7 +47,7 @@ fi
 # ── Download default model ────────────────────────────────────────────────────
 MODEL_FILE="gurtai.gguf"
 if [ ! -f "$MODEL_FILE" ]; then
-    echo "Downloading default model (Qwen2.5-7B Q4_K_M, ~4.5 GB)..."
+    echo "Downloading default model (GurtAPI Q4_K_M, ~4.5 GB)..."
     ./download-model.sh "$MODEL_FILE"
 else
     echo "Model $MODEL_FILE already present."
@@ -60,7 +60,7 @@ echo "│  Setup complete!                                     │"
 echo "│                                                     │"
 echo "│  Start the server:                                   │"
 echo "│    source venv/bin/activate                          │"
-echo "│    uvicorn server:app --host 0.0.0.0 --port 8080    │"
+echo "│    uvicorn server:app --host 0.0.0.0 --port 1080    │"
 echo "│                                                     │"
 echo "│  Or use Docker:                                      │"
 echo "│    docker compose up                                 │"

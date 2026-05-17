@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import os, sys, json, time, signal, subprocess, re, shutil, select, termios, tty
+import os, sys, json, time, signal, subprocess, re, shutil, select, termios, tty, socket
 from typing import Any
 try:
     import requests
@@ -11,16 +11,17 @@ except ImportError:
     print("ERROR: requests not installed. Run: pip install requests")
     sys.exit(1)
 
-SERVER = "http://localhost:8080"
+SERVER = "http://localhost:1080"
 BUDGET_FILE = os.path.expanduser("~/.local/share/learning-budget/state.json")
 
 ANSI_RE = re.compile(r"\033\[[0-9;]*[a-zA-Z]")
 R = "\033[0m"
 B = "\033[1m"
+I = "\033[3m"
 H = "\033[?25l"
 S = "\033[?25h"
 TITLE = "\033]0;GurtAi\007"
-CLEAR = "\033[2J\033[H"
+CLEAR_FULL = "\033[2J\033[H"
 
 def fg(h):
     r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
@@ -48,6 +49,7 @@ budget_state: dict | None = None
 last_draw = 0.0
 running = True
 server_proc: subprocess.Popen | None = None
+tor_enabled = False
 
 def read_budget() -> dict | None:
     try:
@@ -77,14 +79,21 @@ def start_server():
             return
     except Exception:
         pass
-    d = os.path.dirname(os.path.abspath(__file__))
+    # Kill stale uvicorn on our port to force a fresh start
+    subprocess.run(["pkill", "-f", "uvicorn server:app"], capture_output=True, timeout=3)
+    time.sleep(1)
+    d = os.path.dirname(os.path.realpath(__file__))
     venv = os.path.join(d, "venv")
     uvicorn = os.path.join(venv, "bin", "uvicorn") if os.path.isdir(venv) else "uvicorn"
-    server_proc = subprocess.Popen(
-        [uvicorn, "server:app", "--host", "0.0.0.0", "--port", "8080", "--log-level", "warning"],
-        cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    for _ in range(15):
+    log = os.path.join(d, "server.log")
+    with open(log, "a") as lf:
+        server_proc = subprocess.Popen(
+            [uvicorn, "server:app", "--host", "0.0.0.0", "--port", "1080", "--log-level", "warning"],
+            cwd=d, stdout=lf, stderr=lf,
+        )
+    for _ in range(20):
+        if server_proc.poll() is not None:
+            break
         try:
             if requests.get(f"{SERVER}/health", timeout=1).status_code == 200:
                 return
@@ -99,6 +108,11 @@ def ts():
 def vis(s):
     return len(ANSI_RE.sub("", s))
 
+def render_md(text):
+    text = re.sub(r'\*\*(.+?)\*\*', lambda m: f'{B}{m.group(1)}{R}', text)
+    text = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', lambda m: f'{I}{m.group(1)}{R}', text)
+    return text
+
 def rpc(e: str, d: dict | None = None) -> dict:
     r = requests.post(f"{SERVER}{e}", json=d, timeout=120) if d else requests.get(f"{SERVER}{e}", timeout=10)
     r.raise_for_status()
@@ -108,22 +122,25 @@ def _wrap(text: str, width: int) -> list[str]:
     if not text:
         return [""]
     width = max(width, 1)
-    if len(text) <= width:
-        return [text]
-    lines = []
-    while text:
-        if len(text) <= width:
-            lines.append(text)
-            break
-        sp = text.rfind(" ", 0, width + 1)
-        if sp <= 0:
-            lines.append(text)
-            break
-        lines.append(text[:sp])
-        text = text[sp:].lstrip()
-        if len(lines) > 200:
-            lines.append(text)
-            break
+    lines: list[str] = []
+    for para in text.split("\n"):
+        if not para:
+            lines.append("")
+            continue
+        while para:
+            if len(para) <= width:
+                lines.append(para)
+                break
+            sp = para.rfind(" ", 0, width + 1)
+            if sp <= 0:
+                lines.append(para[:width])
+                para = para[width:]
+            else:
+                lines.append(para[:sp])
+                para = para[sp:].lstrip()
+            if len(lines) > 200:
+                lines.append(para)
+                break
     return lines
 
 def draw():
@@ -131,52 +148,78 @@ def draw():
     budget_state = read_budget()
     cols, rows = ts()
 
-    logo = f"  {ACCENT}\u256d\u2500{R} {PRIMARY}{B}Gurt{R}{TEXT}{B}Ai{R} {ACCENT}\u2500\u256e{R}"
-    gap = ""
+    content_w = int(cols * 0.6)
+    content_w = max(min(content_w, cols - 8), 64)
+    pad = (cols - content_w) // 2
+    cw = content_w - 6
 
-    msg_slots = rows - 3
+    timer_str = ""
+    if budget_state is not None:
+        if budget_state["remaining"] > 0:
+            timer_str = f"{INFO}\u23f1{R} {MUTED}{fmt_time(budget_state['remaining'])}{R}"
+        else:
+            timer_str = f"{RED}\u23f0{R} {RED}{fmt_time(0)}{R}"
+
+    tor_str = ""
+    if tor_enabled:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1)
+            s.connect(("127.0.0.1", 9050))
+            tor_str = f"{GREEN}\u25c9{R} {MUTED}Tor{R}"
+            s.close()
+        except Exception:
+            tor_str = f"{RED}\u25c9{R} {MUTED}Tor{R}"
+
+    status_clean = ANSI_RE.sub("", status_text)
+    mode_str = f"{MUTED}{status_clean}{R}"
+
+    hdr_right = "  ".join(filter(None, [timer_str, tor_str]))
+    hdr_fill = content_w - 8 - vis(hdr_right) if hdr_right else 0
+    header = f"{' ' * pad}  {MUTED}GurtAi{R}{' ' * max(0, hdr_fill)}{hdr_right}"
+
+    sep = f"{' ' * pad}{BORDER}{'─' * content_w}{R}"
+
+    msg_slots = rows - 4
     visible = messages[-msg_slots:] if len(messages) > msg_slots else messages
 
     body = []
-    for msg in visible:
+    for midx, msg in enumerate(visible):
         role = msg.get("role", "")
         text = msg.get("text", "")
         extra = msg.get("extra", "")
         rail = PRIMARY if role == "user" else (BLUE if role == "assistant" else MUTED)
-        for w in _wrap(text, cols - 6):
-            body.append(f"  {rail}\u2503{R} {B}{w}{R}")
+        rendered = render_md(text)
+        wrapped = _wrap(rendered, cw - 6)
+        first_para = True
+        for w in wrapped:
+            if not w.strip():
+                body.append(f"{' ' * pad}  {rail}\u2502{R}  ")
+                first_para = True
+                continue
+            rl = rail + ("\u2502" if first_para else " ")
+            first_para = False
+            body.append(f"{' ' * pad}  {rl}{R}  {w}")
         if extra:
-            for w in _wrap(extra, cols - 6):
-                body.append(f"  {MUTED}\u2503{R} {MUTED}{w}{R}")
+            for w in _wrap(extra, cw - 6):
+                body.append(f"{' ' * pad}  {MUTED}\u2502{R}  {MUTED}{w}{R}")
+        if midx < len(visible) - 1:
+            body.append("")
 
     body = body[:msg_slots]
     while len(body) < msg_slots:
         body.append("")
 
-    mi = cols - 8
+    mi = cw - 4
     d = input_text[-mi:] if len(input_text) > mi else input_text
-    inp = f"  {BORDER}\u2503{R} {d}"
+    inp = f"{' ' * pad}  {MUTED}\u276f{R} {d}"
 
-    status_clean = ANSI_RE.sub("", status_text)
-    h_left = f"  {MUTED}{status_clean}{R}"
+    ft_right = f"{'  '.join(filter(None, [mode_str]))}"
+    remaining = pad + content_w - vis(inp) - vis(ft_right)
+    ft_fill = max(0, remaining)
+    footer = f"{inp}{' ' * ft_fill}{ft_right}"
 
-    if budget_state is not None:
-        if budget_state["remaining"] > 0:
-            timer = f" {INFO}\u23f1{R} {MUTED}{fmt_time(budget_state['remaining'])}{R}"
-        else:
-            timer = f" {ERROR}\u23f0{R} {ERROR}{fmt_time(0)}{R}"
-    else:
-        timer = ""
-
-    inp_v = vis(inp)
-    h_left_v = vis(h_left)
-    h_right_v = vis(timer)
-    fill = cols - inp_v - h_left_v - h_right_v - 1
-    if fill < 0:
-        fill = 0
-    footer = f"{inp}{' ' * fill}{h_left}{timer}"
-
-    sys.stdout.write(TITLE + CLEAR + H + "\n".join([logo, gap, *body, footer]))
+    sys.stdout.write(TITLE + CLEAR_FULL + H + "\n".join([header, sep, "", *body, footer]))
     sys.stdout.flush()
     last_draw = time.time()
 
@@ -215,14 +258,19 @@ def main():
     while running:
         ch = getch(1.0)
 
-        budget_state = read_budget()
         if ch is None:
             if time.time() - last_draw >= 1.0:
-                draw()
+                budget_state = read_budget()
             continue
 
         if ch in ("\x03", "\x04"):
             break
+
+        if ch == "\x14":  # Ctrl+T — toggle Tor
+            global tor_enabled
+            tor_enabled = not tor_enabled
+            draw()
+            continue
 
         if ch in ("\r", "\n"):
             line = input_text.strip()
@@ -234,7 +282,7 @@ def main():
             if line in ("/exit", "/quit"):
                 break
             if line == "/help":
-                add_msg("system", "/teach <k> <v>\n/knowledge\n/confirm\n/cancel\n/status\n/exit\n/think <q>\n/review")
+                add_msg("system", "/teach <k> <v>\n/knowledge\n/confirm\n/cancel\n/status\n/exit\n/think <q>\n/review\nCtrl+T toggle Tor")
                 draw()
                 continue
             if line.startswith("/teach "):
@@ -306,6 +354,7 @@ def main():
                     d: dict[str, Any] = {"query": f"Think step by step before answering.\n\n{query}"}
                     if session_id: d["session_id"] = session_id
                     if pending_sid: d["session_id"] = pending_sid
+                    d["use_tor"] = tor_enabled
                     rp = rpc("/ask", d)
                     session_id = rp.get("session_id", session_id)
                     t = rp.get("response", "") or rp.get("explanation", "")
@@ -342,6 +391,7 @@ def main():
                     d = {"query": f"Review this command for safety, impact, and potential issues. List risks:\n\n{last_cmd}"}
                     if session_id: d["session_id"] = session_id
                     if pending_sid: d["session_id"] = pending_sid
+                    d["use_tor"] = tor_enabled
                     rp = rpc("/ask", d)
                     session_id = rp.get("session_id", session_id)
                     t = rp.get("response", "") or rp.get("explanation", "")
@@ -361,6 +411,7 @@ def main():
                     d["session_id"] = session_id
                 if pending_sid:
                     d["session_id"] = pending_sid
+                d["use_tor"] = tor_enabled
                 rp = rpc("/ask", d)
                 session_id = rp.get("session_id", session_id)
                 if rp.get("requires_confirmation"):

@@ -405,7 +405,7 @@ if __name__ == "__main__":
             print("ERROR: --server mode requires client.py (pip install requests)")
             sys.exit(1)
 
-        base_url = "http://localhost:8080"
+        base_url = "http://localhost:1080"
         for arg in sys.argv:
             if arg.startswith("--server="):
                 base_url = arg.split("=", 1)[1]

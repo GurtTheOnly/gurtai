@@ -10,7 +10,7 @@ except ImportError:
     print("ERROR: requests not installed. Run: pip install requests")
     sys.exit(1)
 
-SERVER = "http://localhost:8080"
+SERVER = "http://localhost:1080"
 ANSI_RE = re.compile(r'\033\[[0-9;]*[a-zA-Z]')
 R = "\033[0m"
 B = "\033[1m"

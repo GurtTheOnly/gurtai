@@ -6,7 +6,7 @@ Provides a typed interface for interacting with a running GurtAi server.
 Usage:
     from client import GurtAiClient
 
-    ai = GurtAiClient("http://localhost:8080")
+    ai = GurtAiClient("http://localhost:1080")
     result = ai.ask("install firefox")
     print(result.command)
 
@@ -130,11 +130,11 @@ class GurtAiClient:
     """Client for the GurtAi HTTP API.
 
     Args:
-        base_url: Server URL, e.g. "http://localhost:8080".
+        base_url: Server URL, e.g. "http://localhost:1080".
         timeout: Request timeout in seconds.
     """
 
-    def __init__(self, base_url: str = "http://localhost:8080", timeout: int = 60):
+    def __init__(self, base_url: str = "http://localhost:1080", timeout: int = 60):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 

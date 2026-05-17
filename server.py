@@ -2,7 +2,7 @@
 server.py — GurtAi HTTP API Server (v0.1.0)
 
 A FastAPI server that:
-  1. Loads a small LLM (Qwen2.5-1.5B GGUF) via llama-cpp-python.
+   1. Loads a small LLM (GurtAPI GGUF) via llama-cpp-python.
   2. Exposes /ask  — query → LLM → safety filter → optional execute.
   3. Exposes /confirm — user confirms a previously held command.
   4. Exposes /sessions — browse conversation history.
@@ -13,7 +13,7 @@ A FastAPI server that:
   9. Learns from corrections and successful commands automatically.
 
 Run:
-    MODEL_PATH=./gurtai.gguf uvicorn server:app --host 0.0.0.0 --port 8080
+    MODEL_PATH=./gurtai.gguf uvicorn server:app --host 0.0.0.0 --port 1080
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from safety import SafetyFilter, SafetyResult
 from store import SessionStore, get_store
 from learn import get_knowledge, get_recipes, get_feedback
 from vault import search as search_vault
+from scanner import scan_all, scan_all_raw
+from providers import classify as classify_query, ask as provider_ask
 
 # ---------------------------------------------------------------------------
 # Configuration (environment variables)
@@ -46,11 +48,11 @@ MODEL_PATH = os.environ.get(
     "GURTAI_MODEL_PATH",
     os.environ.get("MODEL_PATH", "./gurtai.gguf"),
 )
-MODEL_N_CTX = int(os.environ.get("GURTAI_N_CTX", "4096"))
+MODEL_N_CTX = int(os.environ.get("GURTAI_N_CTX", "8192"))
 MODEL_N_THREADS = int(os.environ.get("GURTAI_N_THREADS", "4"))
 MAX_TOKENS = int(os.environ.get("GURTAI_MAX_TOKENS", "256"))
 API_HOST = os.environ.get("GURTAI_HOST", "0.0.0.0")
-API_PORT = int(os.environ.get("GURTAI_PORT", "8080"))
+API_PORT = int(os.environ.get("GURTAI_PORT", "1080"))
 COMMAND_TIMEOUT = int(os.environ.get("GURTAI_COMMAND_TIMEOUT", "30"))
 # Set to "0" or "false" to disable LLM (for testing safety layer only)
 ENABLE_LLM = os.environ.get("GURTAI_ENABLE_LLM", "1") not in ("0", "false", "no")
@@ -124,7 +126,7 @@ def _load_llm():
         return None
 
     try:
-        from llama_cpp import Llama  # type: ignore[import-untyped]
+        from llama_cpp import Llama, GGML_TYPE_Q8_0  # type: ignore[import-untyped]
     except ImportError:
         print("[gurtai] llama-cpp-python not installed. 'pip install llama-cpp-python'")
         print("[gurtai] Running in safety-layer-only mode.")
@@ -136,6 +138,9 @@ def _load_llm():
         model_path=MODEL_PATH,
         n_ctx=MODEL_N_CTX,
         n_threads=MODEL_N_THREADS,
+        flash_attn=True,
+        type_k=GGML_TYPE_Q8_0,
+        type_v=GGML_TYPE_Q8_0,
         verbose=False,
     )
     elapsed = time.time() - t0
@@ -305,6 +310,7 @@ def _retrieve_pending(session_id: str) -> dict[str, Any] | None:
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     session_id: str | None = None
+    use_tor: bool = False
 
 
 class ConfirmRequest(BaseModel):
@@ -329,6 +335,42 @@ class ConfirmResponse(BaseModel):
     executed: dict[str, Any] | None = None
     command: str | None = None
     error: str | None = None
+
+
+class ScanRequest(BaseModel):
+    session_id: str | None = None
+    analyze: bool = False
+
+
+class ScanItem(BaseModel):
+    label: str
+    status: str  # pass | warn | fail | info
+    detail: str
+    recommendation: str = ""
+    auto_fix: str = ""
+
+
+class ScanCategory(BaseModel):
+    name: str
+    icon: str
+    items: list[ScanItem]
+
+
+class ScanResponse(BaseModel):
+    categories: list[ScanCategory]
+    summary: str = ""
+    analysis: str = ""
+    fixes: list[dict[str, Any]] = []
+
+
+class FixRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=2000)
+
+
+class FixResponse(BaseModel):
+    executed: dict[str, Any] | None = None
+    command: str = ""
+    error: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -427,20 +469,32 @@ async def ask(req: AskRequest):
     # Store user turn
     _store.append(session_id, "user", query)
 
-    # ── 1. Build context from history + knowledge + vault ──────────────
+    # ── 1. Classify query ─────────────────────────────────────────────
+    qtype = classify_query(query)
+
+    # ── 2. Build context (for local LLM fallback & commands) ──────────
     recent = _store.recent(session_id, n=6)
     history = _store.format_history(recent[:-1]) if len(recent) > 1 else ""
     knowledge_context = _knowledge.as_context()
     recipe_context = _recipes.as_context()
     vault_context = search_vault(query)
 
-    # Try to find a matching recipe first
-    if not history:  # only on fresh turns
+    if not history:
         recipe_cmd = _recipes.find(query)
         if recipe_cmd:
-            pass  # still let the LLM decide, but the recipe context will bias it
+            pass
 
-    # ── 3. Get LLM response ───────────────────────────────────────────
+    # ── 3. Chat/creative → try remote providers first ─────────────────
+    if qtype == "chat":
+        try:
+            resp_text = provider_ask(query, history=history, use_tor=req.use_tor)
+            resp = AskResponse(response=resp_text, action="chat", session_id=session_id)
+            _store.append(session_id, "assistant", resp.model_dump())
+            return resp
+        except ConnectionError:
+            pass
+
+    # ── 4. Get local LLM response (commands + chat fallback) ──────────
     llm_output = _query_llm(query, history=history,
                             knowledge_context=knowledge_context,
                             recipe_context=recipe_context,
@@ -452,7 +506,7 @@ async def ask(req: AskRequest):
         _store.append(session_id, "assistant", resp.model_dump())
         return resp
 
-    # ── 4. Handle non-command actions ─────────────────────────────────
+    # ── 5. Handle non-command actions ─────────────────────────────────
     if action == "refuse":
         return respond(
             response=llm_output.get("reason", "Request refused."),
@@ -479,7 +533,7 @@ async def ask(req: AskRequest):
             language=llm_output.get("language", ""),
         )
 
-    # ── 5. action == "command" — run through safety filter ────────────
+    # ── 6. action == "command" — run through safety filter ────────────
     command = llm_output.get("command", "").strip()
     explanation = llm_output.get("explanation", "")
 
@@ -522,6 +576,75 @@ async def ask(req: AskRequest):
         command=command,
         explanation=explanation,
         executed=exec_result,
+    )
+
+
+@app.post("/scan", response_model=ScanResponse)
+async def scan_endpoint(req: ScanRequest):
+    """Run system scanner and optionally enrich with LLM analysis."""
+    data = scan_all()
+
+    summary = ""
+    analysis = ""
+    if req.analyze:
+        client = _load_llm()
+        if client is not None:
+            try:
+                raw_data = scan_all_raw()
+                prompt = (
+                    "You are GurtAi, a Linux system analyst. "
+                    "Analyze this system scan data and return a JSON object.\n\n"
+                    f"SYSTEM DATA:\n{json.dumps(raw_data, indent=2)}\n\n"
+                    "SCAN RESULTS:\n"
+                    f"{json.dumps(data, indent=2)}\n\n"
+                    "Return JSON: {\"summary\": \"1-2 sentence overall health\", "
+                    "\"analysis\": \"bullet-point recommendations for each issue\"}\n\n"
+                    "Assistant: "
+                )
+                raw = client(
+                    prompt,
+                    max_tokens=512,
+                    temperature=0.05,
+                    stop=["\n\nUser:", "\nUser:", "\n\nAssistant"],
+                    echo=False,
+                )
+                text = raw["choices"][0]["text"].strip()
+                json_str = _extract_json(text)
+                if json_str:
+                    parsed = json.loads(json_str)
+                    summary = parsed.get("summary", "")
+                    analysis = parsed.get("analysis", "")
+                else:
+                    analysis = text
+            except Exception as exc:
+                analysis = f"Analysis unavailable: {exc}"
+
+    if isinstance(analysis, list):
+        analysis = "\n".join(str(x) for x in analysis)
+    if isinstance(summary, list):
+        summary = "\n".join(str(x) for x in summary)
+    analysis = str(analysis) if analysis else ""
+    summary = str(summary) if summary else ""
+
+    fixes = []
+    for cat in data["categories"]:
+        for item in cat.get("items", []):
+            if item.get("auto_fix"):
+                fixes.append({
+                    "label": item["label"],
+                    "command": item["auto_fix"],
+                })
+    return ScanResponse(categories=data["categories"], summary=summary, analysis=analysis, fixes=fixes)
+
+
+@app.post("/fix", response_model=FixResponse)
+async def fix_endpoint(req: FixRequest):
+    """Run a fix command from the scan recommendations."""
+    result = _execute_command(req.command)
+    return FixResponse(
+        executed=result,
+        command=req.command,
+        error=result.get("stderr", "") if result.get("returncode", 0) != 0 else "",
     )
 
 
