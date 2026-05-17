@@ -43,7 +43,7 @@ ACCENT = fg("#9d7cd8")
 BORDER = fg("#484848")
 INFO = CYAN
 DARK_RED = fg("#993333")
-BOX_BG = bg("#080808")
+BOX_BG = bg("#141414")
 
 messages: list[dict] = []
 input_text = ""
@@ -154,8 +154,8 @@ def draw():
     budget_state = read_budget()
     cols, rows = ts()
 
-    content_w = int(cols * 0.2)
-    content_w = max(min(content_w, cols - 8), 40)
+    content_w = int(cols * 0.75)
+    content_w = max(min(content_w, cols - 8), 64)
     pad = (cols - content_w) // 2
     cw = content_w - 6
 
@@ -226,7 +226,7 @@ def draw():
     if len(body) > msg_slots:
         body = body[-msg_slots:]
     while len(body) < msg_slots:
-        body.append(f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}")
+        body.append("")
 
     mi = cw - 4
     d = input_text[-mi:] if len(input_text) > mi else input_text
