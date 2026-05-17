@@ -27,10 +27,6 @@ def fg(h):
     r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
     return f"\033[38;2;{r};{g};{b}m"
 
-def bg(h):
-    r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
-    return f"\033[48;2;{r};{g};{b}m"
-
 PRIMARY = fg("#fab283")
 TEXT = fg("#eeeeee")
 MUTED = fg("#808080")
@@ -43,7 +39,7 @@ ACCENT = fg("#9d7cd8")
 BORDER = fg("#484848")
 INFO = CYAN
 DARK_RED = fg("#993333")
-BOX_BG = bg("#333333")
+
 
 messages: list[dict] = []
 input_text = ""
@@ -189,48 +185,58 @@ def draw():
     msg_slots = rows - 4
     visible = messages[-msg_slots:] if len(messages) > msg_slots else messages
 
-    def add_line(s, bg=False):
-        if not s:
-            body.append(f"{' ' * pad}{BOX_BG}{' ' * content_w}{R}" if bg else "")
-            return
-        if bg:
-            v = vis(s)
-            fill = max(0, content_w - v)
-            safe = s.replace(R, f"{R}{BOX_BG}")
-            body.append(f"{' ' * pad}{BOX_BG}{safe}{' ' * fill}{R}")
-        else:
-            body.append(f"{' ' * pad}{s}")
-
     last_user = -1
     for i, msg in enumerate(visible):
         if msg.get("role") == "user":
             last_user = i
 
     body = []
+    inner_w = content_w - 4
     for midx, msg in enumerate(visible):
         role = msg.get("role", "")
         text = msg.get("text", "")
         extra = msg.get("extra", "")
         rail = PRIMARY if role == "user" else (DARK_RED if role == "assistant" else MUTED)
-        has_box = (role == "user")
         rendered = render_md(text)
         wrapped = _wrap(rendered, cw - 6)
-        first_para = True
-        for w in wrapped:
-            if not w.strip():
-                add_line(f"  {rail}\u2502{R}  ", bg=has_box)
-                first_para = True
-                continue
-            rl = rail + ("\u2502" if first_para else " ")
-            first_para = False
-            add_line(f"  {rl}{R}  {w}", bg=has_box)
-        if extra:
-            for w in _wrap(extra, cw - 6):
-                add_line(f"  {MUTED}\u2502{R}  {MUTED}{w}{R}", bg=has_box)
-        if midx == last_user:
-            add_line(f"  {MUTED}{I}Gurt is always here for you{R}", bg=True)
+
+        if role == "user":
+            body.append(f"{' ' * pad}  {BORDER}\u250c{'\u2500' * inner_w}\u2510{R}")
+            for w in wrapped:
+                if not w.strip():
+                    s = inner_w
+                    body.append(f"{' ' * pad}  {BORDER}\u2502{R}{' ' * s}{BORDER}\u2502{R}")
+                    continue
+                p = inner_w - 2 - vis(w)
+                if p < 0: p = 0
+                body.append(f"{' ' * pad}  {BORDER}\u2502{R}  {w}{' ' * p}{BORDER}\u2502{R}")
+            if extra:
+                for w in _wrap(extra, cw - 6):
+                    p = inner_w - 2 - vis(w)
+                    if p < 0: p = 0
+                    body.append(f"{' ' * pad}  {BORDER}\u2502{R}  {MUTED}{w}{R}{' ' * p}{BORDER}\u2502{R}")
+            if midx == last_user:
+                t = f"  {MUTED}{I}Gurt is always here for you{R}"
+                p = inner_w - vis(t)
+                if p < 0: p = 0
+                body.append(f"{' ' * pad}  {BORDER}\u2502{R}{t}{' ' * p}{BORDER}\u2502{R}")
+            body.append(f"{' ' * pad}  {BORDER}\u2514{'\u2500' * inner_w}\u2518{R}")
+        else:
+            first_para = True
+            for w in wrapped:
+                if not w.strip():
+                    body.append(f"{' ' * pad}  {rail}\u2502{R}  ")
+                    first_para = True
+                    continue
+                rl = rail + ("\u2502" if first_para else " ")
+                first_para = False
+                body.append(f"{' ' * pad}  {rl}{R}  {w}")
+            if extra:
+                for w in _wrap(extra, cw - 6):
+                    body.append(f"{' ' * pad}  {MUTED}\u2502{R}  {MUTED}{w}{R}")
+
         if midx < len(visible) - 1:
-            add_line("")
+            body.append("")
 
     if len(body) > msg_slots:
         body = body[-msg_slots:]
